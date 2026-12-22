@@ -1,0 +1,2984 @@
+// Name        : Daily Liquidity Map
+// Version     : 2.0.0-beta6.0
+// Description : Maps daily liquidity zones, tracks confirmed routes and previews intraday extensions.
+// Author      : RickSimpsonTrading
+// Copyright (c) 2026 RickSimpsonTrading
+// SPDX-License-Identifier: CC-BY-NC-SA-4.0
+// Licensed under Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International.
+// https://creativecommons.org/licenses/by-nc-sa/4.0/
+
+//@version=6
+indicator("Daily Liquidity Map", overlay = true, max_bars_back = 250, max_labels_count = 500, max_lines_count = 500)
+
+// Daily closes confirm routes. Closed intraday bars can preview the next target.
+// Visual grouping leaves analytical prices unchanged.
+const string DET = "01 | Calibration"
+const string TAC = "02 | Intraday Context"
+const string VIS = "03 | A/D display"
+const string OBS = "04 | Complementary levels"
+const string NAV = "05 | Interface"
+// Baseline extension thresholds and frozen evidence
+// refer to distinct completed visits, never individual candles.
+const int DEPTH_CAP43 = 32
+const int DEPTH_MIN43 = 5
+const float DEPTH_RATE43 = 0.60
+string lengthMode = input.string("Adaptive", "Calibration", options = ["Fixed", "Adaptive"], group = DET, tooltip = "Fixed uses constant pivot lengths and thresholds. Adaptive adjusts them using closed daily bars.")
+
+bool useM15 = input.bool(true, "M15 analysis", group = TAC, tooltip = "Automatic recovery after two consecutive valid closes following a gap.")
+bool adaptive51 = input.bool(true, "Adaptive Intraday Extensions", group = TAC, active = useM15, tooltip = "Preview the next depth on closed M15 bars. Only D1 confirms.")
+
+bool useH53 = input.bool(false, "H1 Analysis", group = TAC, active = useM15 and adaptive51, tooltip = "A closed H1 can delay a routine withdrawal by 15–60 min while its vote remains valid. Strong adverse impulses override it.")
+bool hourOn53 = useH53 and useM15 and adaptive51
+
+string display51 = input.string("Wick", "Zone Display Style", tooltip = "Wick: ACC low / DIST high. Average: midpoint. Analysis always uses Full Range.", options = ["Wick", "Average", "Full Range"], group = VIS)
+bool showActive51 = input.bool(true, "Show Active References", tooltip = "Reveal hidden A/D levels used by the active route.", group = VIS)
+int visibleLimit = input.int(10, "Maximum visible zones / groups", tooltip = "A/D lines only. Active references have a separate allowance.", minval = 1, maxval = 500, group = VIS)
+color accColor = input.color(color.rgb(81, 146, 255), "ACC / DIST", group = VIS, inline = "colors")
+color distColor = input.color(color.red, "", group = VIS, inline = "colors")
+string zoneBorderChoice = input.string("Solid", "Zone line style", options = ["Solid", "Dashed", "Dotted"], group = VIS)
+int zoneBorderWidth = input.int(1, "Zone line width", minval = 1, maxval = 3, group = VIS)
+int labelOffset = input.int(0, "Label padding (spaces)", tooltip = "Horizontal spacing for Fibonacci and deviation captions.", minval = 0, maxval = 40, group = VIS)
+
+bool useFibObstacles = input.bool(true, "Fibonacci (analysis + display)", group = OBS)
+string obstacleTf = input.timeframe("1M", "Fibonacci reference period (D1+)", group = OBS)
+bool showDeviationBands = input.bool(true, "Show deviation bands (display only)", group = OBS)
+bool showDeviationClouds = input.bool(true, "Show band clouds", group = OBS, active = showDeviationBands)
+
+string uiMode = input.string("Standard", "Display Mode", options = ["Minimal", "Standard"], group = NAV, tooltip = "Minimal: focus labels only. Standard: short captions. A/D lines have no chart captions.")
+bool showPanel = input.bool(true, "Dashboard", group = NAV, tooltip = "D1 route and local M15 context. Reference can move. Invalidation requires the D1 close.")
+bool showScores43 = input.bool(true, "Directional S/R scores", group = NAV, active = showPanel, tooltip = "Show the expected role beside each price. S = support, R = resistance. ~ = provisional score. Missing scores are hidden. Hover for both roles. Zone scores cover the whole zone, not hit probabilities.")
+string uiCorner = input.string("Top right", "Dashboard Position", options = ["Top left", "Top center", "Top right", "Middle left", "Middle center", "Middle right", "Bottom left", "Bottom center", "Bottom right"], group = NAV)
+
+font41(string name) =>
+    name == "Tiny" ? size.tiny : name == "Small" ? size.small : name == "Large" ? size.large : size.normal
+
+string panelSize = font41(input.string("Small", "Dashboard Text Size", options = ["Tiny", "Small", "Normal", "Large"], group = NAV))
+string uiSize = font41(input.string("Normal", "Labels Text Size", tooltip = "Nearby Fibonacci and deviation labels share a caption. Larger fonts group a wider range. Prices stay unchanged.", options = ["Tiny", "Small", "Normal", "Large"], group = NAV))
+bool verbose41 = input.bool(false, "Detailed descriptions", group = NAV, tooltip = "Show D1, optional H1 and M15 explanations plus target depth. M15 targets remain provisional.")
+bool minimalView = uiMode == "Minimal"
+string panelAnchor = switch uiCorner
+    "Top left" => position.top_left
+    "Top center" => position.top_center
+    "Middle left" => position.middle_left
+    "Middle center" => position.middle_center
+    "Middle right" => position.middle_right
+    "Bottom left" => position.bottom_left
+    "Bottom center" => position.bottom_center
+    "Bottom right" => position.bottom_right
+    => position.top_right
+const int PATH_BOTH = 12
+const int PATH_REPLACED = 13
+const int PATH_NATIVE = 14
+const int FRESH5 = 0
+const int ACTIVE5 = 1
+const int WEAK5 = 2
+const int SLEEP5 = 3
+const int BACK5 = 4
+const int lengthPersistence = 3
+const bool volumeIntelligence = true
+const int volumeLength = 20
+string events60 = input.string("D1", "Alert events", options = ["Off", "D1", "D1 + M15", "All"], group = "06 | Alerts", tooltip = "Create an Any alert() function call alert. D1 includes route changes and outcomes. M15 adds provisional steps. All adds risk and crossings of tracked key and major levels. Live only. Risk, key and major fire at most once each per day.")
+
+const int memoryLimit = 2000
+const bool clusterZones = true
+const bool stabilizeSelection = true
+const bool highlightMajor = true
+const bool showAcc = true
+const bool showDist = true
+const int majorBorderWidth = 2
+const bool enableNavigation = true
+const bool requireOuterContext = false
+const bool allowBreakouts = true
+const bool allowGapBreaks = false
+const bool polarityRanking = true
+const int polarityHalfLife = 126
+const bool levelPolarityEnabled = true
+const bool enableIntermediate = true
+const bool useDeviationObstacles = true
+bool showDeviationEquilibrium = showDeviationBands
+const int deviationCloudTransparency = 95
+const int deviationLength = 21
+const int deviationHistory = 63
+const float nearbyAtr = 3.0
+string zoneBorderStyle = zoneBorderChoice == "Solid" ? line.style_solid : zoneBorderChoice == "Dashed" ? line.style_dashed : line.style_dotted
+
+if barstate.isfirst
+    if not timeframe.isdaily or timeframe.multiplier != 1 or not chart.is_standard
+        runtime.error("Daily Liquidity Map requires a standard 1D chart.")
+
+const int FAST_LEFT = 4
+const int FAST_RIGHT = 3
+const int SLOW_LEFT = 6
+const int SLOW_RIGHT = 6
+const int ACC = 1
+const int DIST = -1
+
+// Use a strict comparison on the older side and allow ties on the newer side.
+// Reject missing pivot prices.
+zoneCandidate(float source, bool isHigh) =>
+    float center = source[1]
+    float older = source[2]
+    float newer = source
+    bool found = bar_index >= 1 and not na(center)
+    if isHigh
+        if newer > center or older >= center
+            found := false
+    else
+        if newer < center or older <= center
+            found := false
+    float bodyEdge = isHigh ? math.max(open[1], close[1]) : math.min(open[1], close[1])
+    // Normalized coordinates preserve the price interval, including zero-width wicks.
+    float lo = math.min(center, bodyEdge)
+    float hi = math.max(center, bodyEdge)
+    [found and not na(bodyEdge), lo, hi]
+
+// Detect confirmed fractal breaks at two scales.
+// Each confirmed pivot may trigger once per excursion. A close back inside
+// the pivot by the same volatility buffer rearms it for a new break. Evaluate
+// against the previous snapshot, then register new pivots. A simultaneous high/low pivot
+// arms both sides but does not impose an arbitrary directional reset.
+float atr14 = ta.atr(14)
+float priorAtr = atr14[1]
+// Derive the noise adjustment from closed daily bars.
+// High efficiency permits faster/narrower confirmation; low efficiency increases
+// the noise margin. Existing ATR-normalized distances are not volatility-scaled twice.
+float lengthTravel = math.sum(math.abs(ta.change(close)), 20)
+float lengthER = lengthTravel > 0 ? math.abs(close - close[20]) / lengthTravel : 0.0
+bool adaptiveCalibration = lengthMode == "Adaptive"
+calibrationNoise(float efficiency, bool ready) =>
+    ready ? math.max(-1.0, math.min(1.0, (0.4 - efficiency) / 0.4)) : 0.0
+float noise = calibrationNoise(nz(lengthER[1], 0.4), adaptiveCalibration and bar_index >= 21 and not na(lengthER[1]))
+float calibrationScale = 1.0 + 0.15 * noise
+float breakAtr = 0.02 * calibrationScale
+float minVoidAtr = 0.65 * calibrationScale
+float navClearanceAtr = 0.02 * calibrationScale
+float navInvalidAtr = 0.05 * calibrationScale
+int candidateLife = 4 + int(math.round(noise))
+int m15RetestWindow = 8 + int(math.round(2.0 * noise))
+float clearance = nz(priorAtr, 0.0) * breakAtr
+// Each call maintains independent pivot history.
+fractalScale(simple int left, simple int right, float buf) =>
+    float hp = ta.pivothigh(high, left, right)
+    float lp = ta.pivotlow(low, left, right)
+    float prevHigh = ta.highest(close[1], right - 1)
+    float prevLow = ta.lowest(close[1], right - 1)
+    var float pivotHigh = na
+    var float pivotLow = na
+    var bool armedHigh = false
+    var bool armedLow = false
+    var int state = 0
+    bool up = armedHigh and not na(pivotHigh) and close > pivotHigh + buf and close > prevHigh
+    bool down = armedLow and not na(pivotLow) and close < pivotLow - buf and close < prevLow
+    bool upTransition = up and state == -1
+    bool downTransition = down and state == 1
+    if barstate.isconfirmed
+        if not armedHigh and not na(pivotHigh) and close < pivotHigh - buf
+            armedHigh := true
+        if not armedLow and not na(pivotLow) and close > pivotLow + buf
+            armedLow := true
+        if up
+            armedHigh := false
+        if down
+            armedLow := false
+        if up != down
+            state := up ? 1 : -1
+        if not na(hp)
+            pivotHigh := hp
+            armedHigh := true
+        if not na(lp)
+            pivotLow := lp
+            armedLow := true
+        if not na(hp) and na(lp)
+            state := -1
+        if not na(lp) and na(hp)
+            state := 1
+    [up, down, upTransition, downTransition]
+
+fractalProfile(simple int fLeft, simple int fRight, simple int sLeft, simple int sRight, float buf) =>
+    [fu, fd, fut, fdt] = fractalScale(fLeft, fRight, buf)
+    [su, sd, sut, sdt] = fractalScale(sLeft, sRight, buf)
+    bool up = fu or su
+    bool down = fd or sd
+    [up, down, up and not down, down and not up, (fu ? 1 : 0) + (su ? 1 : 0), (fd ? 1 : 0) + (sd ? 1 : 0), fut or sut, fdt or sdt]
+
+// Update the fixed profile on every bar to measure event density.
+[fixedFractalUp, fixedFractalDown, fixedFractalAccSignal, fixedFractalDistSignal, fixedAccEvidence, fixedDistEvidence, fixedAccTransition, fixedDistTransition] = fractalProfile(FAST_LEFT, FAST_RIGHT, SLOW_LEFT, SLOW_RIGHT, clearance)
+[sensitiveFractalUp, sensitiveFractalDown, sensitiveFractalAccSignal, sensitiveFractalDistSignal, sensitiveAccEvidence, sensitiveDistEvidence, sensitiveAccTransition, sensitiveDistTransition] = if lengthMode == "Adaptive"
+    fractalProfile(3, 2, 4, 4, clearance)
+else
+    [false, false, false, false, 0, 0, false, false]
+[selectiveFractalUp, selectiveFractalDown, selectiveFractalAccSignal, selectiveFractalDistSignal, selectiveAccEvidence, selectiveDistEvidence, selectiveAccTransition, selectiveDistTransition] = if lengthMode == "Adaptive"
+    fractalProfile(6, 4, 9, 9, clearance)
+else
+    [false, false, false, false, 0, 0, false, false]
+// Regime evidence: directional efficiency (20D), normalized ATR relative to
+// its 63D mean, and recent fixed-detector event density (20D). Hysteresis via
+// separated thresholds and consecutive confirmations. Default starts Balanced.
+float lengthNatr = math.abs(close) > syminfo.mintick ? atr14 / math.abs(close) : na
+float lengthNatrBase = ta.sma(lengthNatr, 63)
+float lengthVolRatio = lengthNatrBase > 0 ? lengthNatr / lengthNatrBase : na
+float lengthDensity = math.sum(fixedFractalAccSignal or fixedFractalDistSignal ? 1.0 : 0.0, 20) / 20.0
+bool lengthReady = bar_index >= 76 and not na(lengthVolRatio) and not na(lengthDensity)
+var int adaptiveProfile = 0
+var int regimePending = 0
+var int regimeCount = 0
+// Snapshot the profile before updating it for tomorrow.
+int selectedProfile = lengthMode == "Adaptive" ? adaptiveProfile : 0
+bool fractalAccSignal = selectedProfile == -1 ? sensitiveFractalAccSignal : selectedProfile == 1 ? selectiveFractalAccSignal : fixedFractalAccSignal
+bool fractalDistSignal = selectedProfile == -1 ? sensitiveFractalDistSignal : selectedProfile == 1 ? selectiveFractalDistSignal : fixedFractalDistSignal
+int accEvidence = selectedProfile == -1 ? sensitiveAccEvidence : selectedProfile == 1 ? selectiveAccEvidence : fixedAccEvidence
+int distEvidence = selectedProfile == -1 ? sensitiveDistEvidence : selectedProfile == 1 ? selectiveDistEvidence : fixedDistEvidence
+bool accTransition = selectedProfile == -1 ? sensitiveAccTransition : selectedProfile == 1 ? selectiveAccTransition : fixedAccTransition
+bool distTransition = selectedProfile == -1 ? sensitiveDistTransition : selectedProfile == 1 ? selectiveDistTransition : fixedDistTransition
+if barstate.isconfirmed and lengthMode == "Adaptive" and lengthReady
+    // Dense/choppy or unusually volatile conditions prefer selective fractals;
+    // efficient trends or sparse events prefer sensitive ones. No volume gate.
+    int desired = (lengthVolRatio >= 1.25 or (lengthER <= 0.25 and lengthDensity >= 0.15)) ? 1 : (lengthVolRatio <= 1.10 and (lengthER >= 0.50 or (lengthDensity <= 0.05 and lengthER >= 0.30))) ? -1 : 0
+    // Hysteresis prevents premature returns from an extreme profile.
+    if adaptiveProfile == 1 and desired == 0 and (lengthVolRatio > 1.10 or (lengthER < 0.35 and lengthDensity >= 0.10))
+        desired := 1
+    if adaptiveProfile == -1 and desired == 0 and lengthVolRatio < 1.20 and lengthER > 0.40
+        desired := -1
+    if desired == adaptiveProfile
+        regimePending := adaptiveProfile
+        regimeCount := 0
+    else
+        regimeCount := desired == regimePending ? regimeCount + 1 : 1
+        regimePending := desired
+        if regimeCount >= lengthPersistence
+            adaptiveProfile := desired
+            regimeCount := 0
+
+var float fractalAccPrice = na
+var float fractalDistPrice = na
+if barstate.isconfirmed
+    if fractalAccSignal
+        fractalAccPrice := low
+    if fractalDistSignal
+        fractalDistPrice := high
+[fractalDistFound, fractalDistLo, fractalDistHi] = zoneCandidate(fractalDistPrice, true)
+[fractalAccFound, fractalAccLo, fractalAccHi] = zoneCandidate(fractalAccPrice, false)
+// Require a confirmed signal on the origin candle.
+bool newDist = barstate.isconfirmed and (fractalDistFound and fractalDistSignal[1])
+bool newAcc = barstate.isconfirmed and (fractalAccFound and fractalAccSignal[1])
+// Analysis always retains the full tick-rounded interval.
+project42(float lo, float hi) =>
+    float a = math.round_to_mintick(lo)
+    float b = math.round_to_mintick(hi)
+    [a, b]
+
+[selectedDistLo, selectedDistHi] = project42(fractalDistLo, fractalDistHi)
+[selectedAccLo, selectedAccHi] = project42(fractalAccLo, fractalAccHi)
+
+// Diagnostic context and volume evidence, sampled on the origin candle.
+// Relative volume uses only the preceding N bars. Missing/zero volume is unknown.
+// Signed pressure is an OHLC proxy, not executed buy/sell volume or order flow.
+clip01(float x) => math.max(0.0, math.min(1.0, x))
+float volumeSamples = math.sum(not na(volume[1]) and volume[1] > 0 ? 1.0 : 0.0, volumeLength)
+float volumeSum = math.sum(not na(volume[1]) and volume[1] > 0 ? volume[1] : 0.0, volumeLength)
+float volumeCoverage = volumeSamples / volumeLength
+float volumeBase = volumeSamples > 0 ? volumeSum / volumeSamples : na
+bool usableVolume = volumeIntelligence and volumeCoverage >= 0.8 and not na(volume) and volume > 0 and volumeBase > 0
+float relativeVolume = usableVolume ? volume / volumeBase : na
+float candleSpan = high - low
+float locationPressure = candleSpan > 0 ? (2.0 * close - high - low) / candleSpan : 0.0
+float bodyPressure = candleSpan > 0 ? (close - open) / candleSpan : 0.0
+float signedPressure = 0.6 * locationPressure + 0.4 * bodyPressure
+float volumePressure = usableVolume ? signedPressure * relativeVolume : na
+float resultAtr = priorAtr > 0 ? math.abs(close - close[1]) / priorAtr : na
+// High relative effort with limited close-to-close displacement. A rejection
+// toward the expected direction is needed for an absorption proxy.
+float effortResult = usableVolume and not na(resultAtr) ? clip01(relativeVolume - 1.0) * (1.0 - clip01(resultAtr)) : na
+float accAbsorption = not na(effortResult) ? 100.0 * effortResult * math.max(0.0, signedPressure) : na
+float distAbsorption = not na(effortResult) ? 100.0 * effortResult * math.max(0.0, -signedPressure) : na
+// Position in a prior 63-session envelope is descriptive, not a trend label.
+float contextHi = ta.highest(high[1], 63)
+float contextLo = ta.lowest(low[1], 63)
+float contextPosition = bar_index >= 63 and contextHi > contextLo ? clip01((close - contextLo) / (contextHi - contextLo)) : na
+// Data coverage is zero if origin volume is unavailable; otherwise it describes
+// the fraction of preceding observations with positive volume. It is not a probability
+// or a measure of the feed's actual accuracy.
+float dataCoverage = volumeIntelligence and not na(volumeCoverage) ? (not na(volume) and volume > 0 ? 100.0 * volumeCoverage : 0.0) : na
+
+// Independent directional evidence. Support = approach from above;
+// resistance = approach from below. Neither role is inferred from ACC/DIST.
+// A visit counts once, on a confirmed departure. Gap-only crossings are not tests.
+// Amplitude is the observed excursion from the zone edge, including the departure
+// bar and up to three later D1 bars, stopping before any intersecting/gap bar.
+type PolarityStats
+    int tests = 0
+    int rejects = 0
+    int passages = 0
+    int reclaims = 0
+    int gaps = 0
+    int samples = 0
+    int interrupted = 0
+    int lastTest = na
+    int updated = na
+    float lastPen = na
+    float previousPeak = na
+    float lastPeak = na
+    float meanPeak = na
+    float wTests = 0.0
+    float wRejects = 0.0
+    float wGaps = 0.0
+    float wSamples = 0.0
+    float wAmplitude = 0.0
+
+// Fresh reference on each invocation; not a shared singleton.
+newPolarityStats() =>
+    PolarityStats.new()
+
+// Lazy exponential decay: no per-zone daily scoring/update sweep.
+polDecay(PolarityStats st) =>
+    na(st.updated) ? 1.0 : math.pow(0.5, math.max(0, bar_index - st.updated) / float(polarityHalfLife))
+
+polAdvance(PolarityStats st) =>
+    float d = polDecay(st)
+    st.wTests *= d
+    st.wRejects *= d
+    st.wGaps *= d
+    st.wSamples *= d
+    st.wAmplitude *= d
+    st.updated := bar_index
+    st.updated
+
+polVisit(PolarityStats st, bool rejected, bool reclaimed, float pen) =>
+    polAdvance(st)
+    st.tests += 1
+    st.rejects += rejected ? 1 : 0
+    st.passages += rejected ? 0 : 1
+    st.reclaims += rejected and reclaimed ? 1 : 0
+    st.wTests += 1.0
+    st.wRejects += rejected ? 1.0 : 0.0
+    st.lastTest := bar_index
+    st.lastPen := pen
+    st.tests
+
+polGap(PolarityStats st) =>
+    polAdvance(st)
+    st.gaps += 1
+    st.wGaps += 1.0
+    st.gaps
+
+polExcursion(PolarityStats st, float peak, bool interrupted) =>
+    polAdvance(st)
+    st.samples += 1
+    st.interrupted += interrupted ? 1 : 0
+    st.previousPeak := st.lastPeak
+    st.lastPeak := peak
+    st.meanPeak := nz(st.meanPeak, 0.0) + (peak - nz(st.meanPeak, 0.0)) / st.samples
+    st.wSamples += 1.0
+    st.wAmplitude += clip01(peak) // 1 ATR or more saturates amplitude contribution.
+    st.samples
+
+polEffectiveN(PolarityStats st) =>
+    st.wTests * polDecay(st)
+
+// A bounded descriptive heuristic, not a success probability. Rate contributes
+// 65%; capped amplitude contributes 35% of the rejection quality. Standalone
+// gap crossings reduce rate with half weight but do not increase test confidence.
+// Shrink toward 50 with limited/stale observations. An amplitude prior of
+// 0.5 with one effective sample keeps old/pending measurements neutral.
+// No classifiable physical tests => N/A.
+polScore(PolarityStats st) =>
+    float result = na
+    if st.tests > 0
+        float d = polDecay(st)
+        float n = st.wTests * d
+        float denom = st.wTests + 0.5 * st.wGaps
+        float rate = denom > 0 ? clip01(st.wRejects / denom) : 0.5
+        float amp = clip01((st.wAmplitude * d + 0.5) / (st.wSamples * d + 1.0))
+        float raw = rate * (0.65 + 0.35 * amp)
+        result := math.max(0.0, math.min(100.0, 50.0 + n / (n + 3.0) * (100.0 * raw - 50.0)))
+    result
+
+polQualified(PolarityStats st) =>
+    st.tests >= 2 and polEffectiveN(st) >= 1.5
+
+polText(float score) =>
+    na(score) ? "N/A" : str.tostring(score, "0")
+
+// Historical data model. Origin and availability are separate timestamps.
+// Identity, type, geometry and detection evidence are immutable. Behavior is updated only on confirmed D1 bars.
+type Zone
+    int id
+    int kind
+    float lo
+    float hi
+    int originTime
+    int confirmationTime
+    int confirmationBarTime
+    int scales = 0
+    bool transition = false
+    float position = na
+    float relVolume = na
+    float pressure = na
+    float absorption = na
+    float coverage = na
+    int lastSide = 0
+    int visits = 0
+    int rejections = 0
+    int passages = 0
+    int unresolved = 0
+    int crossings = 0
+    int gapCrossings = 0
+    int lastTouchBar = na
+    int lastCrossBar = na
+    int visitSide = 0
+    // Depth samples are bounded, stored in ticks and split by arrival side.
+    array<int> depthUp43 = na
+    array<int> depthDown43 = na
+    bool depthValid43 = false
+    int depthTicks43 = 0
+    float visitPen = na
+    float lastPen = na
+    float previousPen = na
+    int lastVisitBars = 0
+    int visitStartBar = na
+    int followSide = 0
+    int followStart = na
+    float followAtr = na
+    float followPeak = 0.0
+    int reactionSamples = 0
+    int interruptedSamples = 0
+    float reactionMean = na
+    float lastReaction = na
+    float previousReaction = na
+    bool retired = false
+    PolarityStats support = na
+    PolarityStats resistance = na
+    bool visitCrossed = false
+    bool polarityVisitAmbiguous = false
+    bool polarityFollowValid = false
+    int polarityUnknownVisits = 0
+    float polarityPeak = 0.0
+    int detectionProfile = 0
+    int lastSeedUp = na
+    int lastSeedDown = na
+
+    int life = 0
+    int failures = 0
+    int recoveries = 0
+    int lastClassified = na
+
+// Only resolved physical visits change inclusion. Time alone never removes a zone.
+life5(Zone z, bool rejected, float a) =>
+    int before = z.life
+    bool recent = not na(z.lastClassified) and bar_index - z.lastClassified <= polarityHalfLife
+    z.lastClassified := bar_index
+    if rejected
+        float away = z.visitSide == 1 ? high - z.hi : z.lo - low
+        bool strong = a > 0 and away >= 0.5 * a
+        z.recoveries := (recent ? z.recoveries : 0) + 1
+        z.failures := 0
+        if before == SLEEP5
+            if strong or z.recoveries >= 2
+                z.life := BACK5
+        else
+            z.life := ACTIVE5
+    else
+        z.recoveries := 0
+        z.failures := (recent ? z.failures : 0) + 1
+        float best = math.max(nz(polScore(z.support), 50), nz(polScore(z.resistance), 50))
+        z.life := z.failures >= 3 and best < 60 ? SLEEP5 : z.failures >= 2 ? WEAK5 : ACTIVE5
+    (before == SLEEP5) != (z.life == SLEEP5)
+
+lifeName5(Zone z) =>
+    z.life == SLEEP5 ? "Dormant" : z.life == BACK5 ? "Reactivated" : z.life == WEAK5 ? "Weakened" : z.life == FRESH5 ? "Fresh" : "Active"
+
+ticks43(float distance) =>
+    int(math.round(distance / syminfo.mintick))
+
+mid43(Zone z) =>
+    math.round_to_mintick(math.avg(z.lo, z.hi))
+
+// A gap landing inside the zone did not test the proximal edge.
+// Exclude skipped, ambiguous, unresolved and one-tick visits.
+observeDepth43(Zone z, bool continuing) =>
+    int side = z.visitSide
+    int width = ticks43(z.hi - z.lo)
+    float start = side == -1 ? z.lo : z.hi
+    if not continuing
+        z.depthTicks43 := 0
+        z.depthValid43 := width >= 2 and side != 0 and side * (open - start) >= 0 and low <= start and high >= start
+    if z.depthValid43
+        int opening = ticks43(side * (start - open))
+        if z.polarityVisitAmbiguous or opening > z.depthTicks43
+            z.depthValid43 := false
+        else
+            int depth = ticks43(side == -1 ? high - z.lo : z.hi - low)
+            z.depthTicks43 := math.max(z.depthTicks43, math.min(width, depth))
+    z.depthValid43
+
+commitDepth43(Zone z) =>
+    if z.depthValid43
+        if z.visitSide == -1 and na(z.depthUp43)
+            z.depthUp43 := array.new<int>()
+        if z.visitSide == 1 and na(z.depthDown43)
+            z.depthDown43 := array.new<int>()
+        array<int> samples = z.visitSide == -1 ? z.depthUp43 : z.depthDown43
+        if array.size(samples) >= DEPTH_CAP43
+            array.shift(samples)
+        array.push(samples, z.depthTicks43)
+    z.depthValid43 := false
+    z.depthTicks43
+
+polSide(Zone z, int approach) =>
+    approach == 1 ? z.support : z.resistance
+
+polForRole(Zone z, int approach) =>
+    float value = na
+    if approach != 0
+        value := polScore(polSide(z, approach))
+    value
+
+
+confidence5(PolarityStats st) =>
+    float n = polEffectiveN(st)
+    st.tests == 0 ? "Untested" : n < 5 ? "Low" : n < 15 ? "Moderate" : "High"
+
+evidence5(PolarityStats st) =>
+    confidence5(st) + " · " + str.tostring(st.tests) + " tests · effective " + str.tostring(polEffectiveN(st), "0.0") + (na(st.lastTest) ? "" : " · last " + str.tostring(bar_index - st.lastTest) + "D ago")
+
+polLabelValue(PolarityStats st) =>
+    float score = polScore(st)
+    na(score) ? "—" : (polEffectiveN(st) >= 5 ? "" : "~") + polText(score)
+
+polRoleLabel(PolarityStats sup, PolarityStats res, string mode) =>
+    string result = ""
+    if mode == "Both"
+        result := "S" + polLabelValue(sup) + " R" + polLabelValue(res)
+    else if mode == "Dominant"
+        float ss = polScore(sup)
+        float rs = polScore(res)
+        bool sOK = polQualified(sup)
+        bool rOK = polQualified(res)
+        bool sWins = sOK and ss >= 60 and (not rOK or ss - rs >= 10)
+        bool rWins = rOK and rs >= 60 and (not sOK or rs - ss >= 10)
+        result := sWins ? "S" + polLabelValue(sup) : rWins ? "R" + polLabelValue(res) : "No dominant role"
+    result
+
+// Sorted secondary indexes contain the same zone references, not duplicate records.
+// Find the first coordinate >= value (or > value when strict is true).
+coord(Zone z, bool useHigh) =>
+    useHigh ? z.hi : z.lo
+
+bound(array<Zone> pool, float value, bool useHigh, bool strict) =>
+    int a = 0
+    int b = array.size(pool)
+    while a < b
+        int m = int(math.floor((a + b) * 0.5))
+        float x = coord(array.get(pool, m), useHigh)
+        if x < value or (strict and x == value)
+            a := m + 1
+        else
+            b := m
+    a
+
+insertSorted(array<Zone> pool, Zone z, bool useHigh) =>
+    array.insert(pool, bound(pool, coord(z, useHigh), useHigh, true), z)
+
+removeSorted(array<Zone> pool, Zone z, bool useHigh) =>
+    float x = coord(z, useHigh)
+    int i = bound(pool, x, useHigh, false)
+    bool removed = false
+    while i < array.size(pool)
+        Zone item = array.get(pool, i)
+        if coord(item, useHigh) != x
+            break
+        if item.id == z.id
+            array.remove(pool, i)
+            removed := true
+            break
+        i += 1
+    removed
+
+sideOf(Zone z, float p) =>
+    p > z.hi ? 1 : p < z.lo ? -1 : 0
+
+touchesZone(Zone z, float h, float l) =>
+    h >= z.lo and l <= z.hi
+
+penetration(Zone z, int approach, float h, float l) =>
+    float w = math.max(z.hi - z.lo, syminfo.mintick)
+    approach == 1 ? clip01((z.hi - l) / w) : approach == -1 ? clip01((h - z.lo) / w) : na
+
+var array<Zone> zones = array.new<Zone>()
+var array<Zone> byLow = array.new<Zone>()
+var array<Zone> byHigh = array.new<Zone>()
+var array<Zone> activeVisits = array.new<Zone>()
+var array<Zone> followUps = array.new<Zone>()
+var int nextId = 1
+var int totalAcc = 0
+var int totalDist = 0
+var int evicted = 0
+var int observedCandidates = 0
+var int resolvedVisits = 0
+
+// Structural navigation: union of all stored intervals, not display groups.
+// A component is a connected occupied price interval (including touching edges).
+// Raw zone identity and exact geometry are retained; only clearance uses the union.
+const int PATH_LONG = 1
+const int PATH_SHORT = -1
+const int PATH_REVERSAL = 1
+const int PATH_BREAKOUT = 2
+const int PATH_ACTIVE = 1
+const int PATH_TARGET = 2
+const int PATH_INVALID = 3
+const int PATH_AMBIGUOUS = 5
+const int PATH_DEVELOPING = 8
+const int PATH_GAPPED = 9
+const int PATH_REJECT43 = 11
+
+type Occupied
+    float lo
+    float hi
+    Zone lowAcc = na
+    Zone lowDist = na
+    Zone highAcc = na
+    Zone highDist = na
+    int count = 0
+
+// Select the closest exact boundary of each kind; ties prefer the newest ID.
+preferEdge(Zone old, Zone z, bool upper) =>
+    na(old) or (upper ? z.hi > old.hi : z.lo < old.lo) or ((upper ? z.hi == old.hi : z.lo == old.lo) and z.id > old.id)
+
+addOccupied(Occupied c, Zone z) =>
+    c.lo := math.min(c.lo, z.lo)
+    c.hi := math.max(c.hi, z.hi)
+    c.count += 1
+    if z.kind == ACC
+        if preferEdge(c.lowAcc, z, false)
+            c.lowAcc := z
+        if preferEdge(c.highAcc, z, true)
+            c.highAcc := z
+    else
+        if preferEdge(c.lowDist, z, false)
+            c.lowDist := z
+        if preferEdge(c.highDist, z, true)
+            c.highDist := z
+
+rebuildOccupied(array<Occupied> out, array<Zone> sorted) =>
+    array.clear(out)
+    Occupied c = na
+    for z in sorted
+        if z.life == SLEEP5
+            continue
+        if na(c) or z.lo > c.hi
+            c := Occupied.new(z.lo, z.hi)
+            array.push(out, c)
+        addOccupied(c, z)
+
+// First component whose lower boundary is strictly greater than p.
+nextComponent(array<Occupied> pool, float p) =>
+    int a = 0
+    int b = array.size(pool)
+    while a < b
+        int m = int(math.floor((a + b) * 0.5))
+        Occupied c = array.get(pool, m)
+        if c.lo <= p
+            a := m + 1
+        else
+            b := m
+    a
+
+// A valid gap has two adjacent components and p strictly inside the open interval.
+// Return the upper component index, or -1 if p is occupied/unbounded.
+gapIndex(array<Occupied> pool, float p) =>
+    int i = nextComponent(pool, p)
+    int result = -1
+    if i > 0 and i < array.size(pool)
+        Occupied lower = array.get(pool, i - 1)
+        Occupied upper = array.get(pool, i)
+        if p > lower.hi and p < upper.lo
+            result := i
+    result
+
+edgeZone(Occupied c, int kind, bool upper) =>
+    Zone z = kind == ACC ? (upper ? c.highAcc : c.lowAcc) : (upper ? c.highDist : c.lowDist)
+    // Never use a representative hidden behind a different raw boundary.
+    if not na(z) and (upper ? z.hi != c.hi : z.lo != c.lo)
+        z := na
+    z
+
+// Only a previously weak boundary can be bypassed. Require physical evidence,
+// a directional close, and no strong intervening structural boundary.
+permeable58(Zone z, int d) =>
+    array<int> samples58 = d == 1 ? z.depthUp43 : z.depthDown43
+    int n = na(samples58) ? 0 : array.size(samples58)
+    int width = ticks43(z.hi - z.lo)
+    int deep = 0
+    if n >= DEPTH_MIN43 and width >= 2
+        for distance in samples58
+            deep += distance * 2 >= width ? 1 : 0
+    PolarityStats role = polSide(z, -d)
+    bool weakRole = polEffectiveN(role) >= 5 and nz(polScore(role), 50) <= 45
+    bool penetrated = n >= DEPTH_MIN43 and deep >= DEPTH_RATE43 * n
+    float span = math.max(high - low, syminfo.mintick)
+    bool drive = d * (close - open) >= 0.45 * span and d * (close - close[1]) > 0
+    drive and (penetrated or weakRole)
+
+// The same-type breakout destination may be behind one or more opposite-type
+// components. Its first obstacle is always the adjacent component, not the target.
+findBreakTarget(array<Occupied> pool, int gap, int dir) =>
+    Zone result = na
+    bool blocked58 = false
+    int i = dir == PATH_LONG ? gap : gap - 1
+    while i >= 0 and i < array.size(pool)
+        Occupied c = array.get(pool, i)
+        Zone z = dir == PATH_LONG ? c.lowDist : c.highAcc
+        Zone guard58 = dir == 1 ? c.lowAcc : c.highDist
+        if not na(guard58)
+            PolarityStats wall = polSide(guard58, -dir)
+            if polEffectiveN(wall) >= 5 and polScore(wall) >= 60
+                if na(result)
+                    blocked58 := true
+                else
+                    break
+        if not na(z)
+            if na(result)
+                result := z
+                // A weak first zone stays an obstacle. Consider only the next
+                // same-kind destination, never search indefinitely for strength.
+                if blocked58 or z.life != WEAK5 or not permeable58(z, dir)
+                    break
+            else
+                PolarityStats challenger = polSide(z, -dir)
+                float incumbent = polEffectiveN(polSide(result, -dir)) >= 5 ? nz(polForRole(result, -dir), 50) : 50.0
+                if z.life != WEAK5 and polEffectiveN(challenger) >= 5 and polScore(challenger) >= math.max(60.0, incumbent + 10)
+                    result := z
+                break
+        i += dir
+    result
+
+type StructuralPath
+    int state = 0
+    int family = 0
+    int dir = 0
+    Zone source = na
+    Zone destination = na
+    float fromEdge = na
+    float finalPrice = na
+    float invalidation = na
+    float firstObstacle = na
+    float startPrice = na
+    float startAtr = na
+    int startBar = na
+    int seedBar = na
+    float sourceFar = na
+    int endBar = na
+    float mfe = 0.0
+    // Freeze evidence before the confirming candle updates the visit memory.
+    // Immutable proximal objective plus the current prospective stage.
+    float initial43 = na
+    int stage43 = 0
+    int stagesBar43 = na
+    int n43 = 0
+    int middleHits43 = 0
+    int farHits43 = 0
+    int seedLife = 4
+    float seedDeparture = na
+
+    int stress58 = 0
+    int weakDays = 0
+    int backing = 0
+    bool uncertain = false
+    bool replacedIn = false
+
+// Fresh reference on each invocation; not a shared singleton.
+newStructuralPath() =>
+    StructuralPath.new()
+
+// Last observable approach to the entire current component, not to an embedded raw zone.
+// Use bounded approach history to qualify route candidates without inferring intraday order.
+componentSide(float lo, float hi, float price) =>
+    price > hi ? 1 : price < lo ? -1 : 0
+
+componentApproach(float lo, float hi) =>
+    int approach = 0
+    for k = 1 to 40
+        if not na(close[k])
+            approach := componentSide(lo, hi, close[k])
+            if approach != 0
+                break
+    approach
+
+// A candidate is a separate object from any confirmed local/major path.
+// Seed only from the adjacent/occupied component, with observed contact of the
+// requested raw type. Mixed origin components may qualify, but departure must
+// clear the entire component. Reversal destinations still require the exact
+// opposite-type exposed edge: no hidden A/D obstacle is skipped.
+// Diagnostic codes: 0 no bounded adjacent interval, 1 no contact, 2 narrow,
+// 3 wrong edge/type, 4 approach/gap, 5 target already touched, 6 developing,
+// 7 confirmed, 8 outer context, 9 expired/structure changed, 10 invalidated.
+seedRoute(array<Occupied> pool, int dir, float prev, float o, float h, float l, float c, float a, float ctxLo, float ctxHi) =>
+    StructuralPath p = na
+    int reason = 0
+    int j = nextComponent(pool, c)
+    bool inside = false
+    if j > 0
+        Occupied prior = array.get(pool, j - 1)
+        inside := c <= prior.hi
+    int gap = dir == PATH_LONG ? j : inside ? j - 1 : j
+    if gap >= 1 and gap < array.size(pool) and a > 0 and not na(prev)
+        Occupied bottom = array.get(pool, gap - 1)
+        Occupied top = array.get(pool, gap)
+        Occupied origin = dir == PATH_LONG ? bottom : top
+        Occupied ahead = dir == PATH_LONG ? top : bottom
+        Zone src = dir == PATH_LONG ? origin.highDist : origin.lowAcc
+        bool native = false
+        int incoming = top.lo - bottom.hi >= minVoidAtr * a ? componentApproach(origin.lo, origin.hi) : 0
+        if incoming == dir
+            Zone natural = edgeZone(origin, dir == 1 ? ACC : DIST, dir == 1)
+            Zone opposite = edgeZone(ahead, dir == 1 ? DIST : ACC, dir == -1)
+            if not na(natural) and not na(opposite) and touchesZone(natural, h, l)
+                src := natural
+                native := true
+        reason := 3
+        if not na(src)
+            float edge = dir == PATH_LONG ? origin.hi : origin.lo
+            float far = dir == PATH_LONG ? origin.lo : origin.hi
+            float first = dir == PATH_LONG ? ahead.lo : ahead.hi
+            float width = top.lo - bottom.hi
+            bool wide = width >= minVoidAtr * a
+            int previousSide = componentSide(origin.lo, origin.hi, prev)
+            int approach = wide ? incoming : 0
+            int openSide = componentSide(origin.lo, origin.hi, o)
+            bool touch = touchesZone(src, h, l)
+            bool gapOnly = not (h >= origin.lo and l <= origin.hi) and previousSide == -dir and openSide == dir and (dir * (c - edge) > navClearanceAtr * a)
+            bool ambiguousOpen = touch and approach != 0 and openSide == -approach
+            bool reversal = touch and approach == dir and not ambiguousOpen
+            bool breakout = allowBreakouts and approach == -dir and not ambiguousOpen and (touch or (gapOnly and allowGapBreaks))
+            // Evaluate reason codes in order of precedence.
+            bool interaction = reversal or breakout
+            reason := (not wide ? 2 : not (touch or (allowGapBreaks and gapOnly)) ? 1 : 4)
+            if wide and interaction
+                float pos = not na(ctxLo) and not na(ctxHi) and ctxHi > ctxLo ? clip01((edge - ctxLo) / (ctxHi - ctxLo)) : na
+                bool outer = not na(pos) and (dir == PATH_LONG ? pos <= 1.0 / 3.0 : pos >= 2.0 / 3.0)
+                bool contextOK = not reversal or not requireOuterContext or outer
+                reason := contextOK ? 3 : 8
+                if contextOK
+                    Zone dst = native ? edgeZone(ahead, dir == 1 ? DIST : ACC, dir == -1) : reversal ? edgeZone(ahead, dir == PATH_LONG ? ACC : DIST, dir == PATH_SHORT) : findBreakTarget(pool, gap, dir)
+                    reason := 3
+                    if not na(dst)
+                        float tp = dir == PATH_LONG ? dst.lo : dst.hi
+                        float inv = far - dir * navInvalidAtr * a
+                        bool untouched = dir == PATH_LONG ? h < tp : l > tp
+                        reason := 5
+                        if untouched and dir * (tp - c) > syminfo.mintick
+                            p := StructuralPath.new(state = PATH_DEVELOPING, family = native ? PATH_NATIVE : reversal ? PATH_REVERSAL : PATH_BREAKOUT, dir = dir, source = src, destination = dst, fromEdge = edge, sourceFar = far, finalPrice = tp, invalidation = inv, firstObstacle = first, startAtr = a, seedLife = candidateLife, seedDeparture = navClearanceAtr * a)
+                            p.seedBar := bar_index
+                            reason := 6
+    [p, reason]
+
+seedCandidate(array<Occupied> pool, int dir, float a, float ctxLo, float ctxHi) =>
+    [p, reason] = seedRoute(pool, dir, close[1], open, high, low, close, a, ctxLo, ctxHi)
+    [na(p) ? newStructuralPath() : p, reason]
+
+// Validate the original candidate, without changing its source or target. A
+// newly known zone may change a component; requalify only on a fresh interaction.
+candidateStructure(array<Occupied> pool, StructuralPath p) =>
+    bool valid = false
+    if p.state == PATH_DEVELOPING and not p.source.retired and not p.destination.retired and p.source.life != SLEEP5 and p.destination.life != SLEEP5
+        int j = nextComponent(pool, p.fromEdge)
+        int gap = p.dir == PATH_LONG ? j : j - 1
+        if gap >= 1 and gap < array.size(pool)
+            Occupied lower = array.get(pool, gap - 1)
+            Occupied upper = array.get(pool, gap)
+            Occupied origin = p.dir == PATH_LONG ? lower : upper
+            Occupied ahead = p.dir == PATH_LONG ? upper : lower
+            float edge = p.dir == PATH_LONG ? origin.hi : origin.lo
+            float far = p.dir == PATH_LONG ? origin.lo : origin.hi
+            Zone expected = p.family == PATH_NATIVE ? edgeZone(ahead, p.dir == 1 ? DIST : ACC, p.dir == -1) : p.family == PATH_REVERSAL ? edgeZone(ahead, p.dir == PATH_LONG ? ACC : DIST, p.dir == PATH_SHORT) : findBreakTarget(pool, gap, p.dir)
+            valid := p.source.lo >= origin.lo and p.source.hi <= origin.hi and edge == p.fromEdge and far == p.sourceFar and not na(expected) and expected.id == p.destination.id and (p.dir == PATH_LONG ? ahead.lo : ahead.hi) == p.firstObstacle
+    valid
+
+// Return a status only; mutation/commit is restricted to confirmed Daily bars.
+candidateStatus(array<Occupied> pool, StructuralPath p, float a) =>
+    int status = 0
+    if p.state == PATH_DEVELOPING
+        bool touched = p.dir == PATH_LONG ? high >= p.finalPrice : low <= p.finalPrice
+        bool invalid = p.dir * (close - p.invalidation) <= 0
+        if bar_index - p.seedBar >= p.seedLife or not candidateStructure(pool, p)
+            status := 9
+        else if touched
+            status := 5
+        else if invalid
+            status := 10
+        else
+            int gap = gapIndex(pool, close)
+            bool inOriginalGap = gap >= 1
+            if inOriginalGap
+                Occupied lower = array.get(pool, gap - 1)
+                Occupied upper = array.get(pool, gap)
+                inOriginalGap := (p.dir == PATH_LONG ? lower.hi == p.fromEdge : upper.lo == p.fromEdge) and (p.dir == PATH_LONG ? upper.lo == p.firstObstacle : lower.hi == p.firstObstacle)
+            bool departed = p.dir * (close - p.fromEdge) > (adaptiveCalibration ? p.seedDeparture : navClearanceAtr * a)
+            // A breakout may touch a checkpoint before confirmation, but cannot
+            // assert its passage or a target hit. Close must be in the first leg.
+            status := inOriginalGap and departed ? 7 : 6
+    status
+
+// Freeze counts before the confirmation bar adds any observation.
+freezeDepth43(StructuralPath p) =>
+    Zone z = p.destination
+    p.initial43 := p.finalPrice
+    int width = ticks43(z.hi - z.lo)
+    int middle = math.abs(ticks43(mid43(z) - p.initial43))
+    array<int> history43 = p.dir == PATH_LONG ? z.depthUp43 : z.depthDown43
+    if width >= 2 and middle > 0 and middle < width and not na(history43)
+        p.n43 := array.size(history43)
+        for sample43 in history43
+            p.middleHits43 += sample43 >= middle ? 1 : 0
+            p.farHits43 += sample43 >= width ? 1 : 0
+    p.n43
+
+confirmCandidate(StructuralPath p, float a) =>
+    p.state := PATH_ACTIVE
+    p.startBar := bar_index
+    p.startPrice := close
+    p.startAtr := a
+    freezeDepth43(p)
+    p
+
+// Shared first observable barrier event. Opening observations precede range
+// observations. A range spanning both barriers with an interior open is ambiguous.
+const int FP_NONE = 0
+const int FP_TOUCH = 1
+const int FP_INVALID = 2
+const int FP_GAP_TARGET = 3
+const int FP_GAP_INVALID = 4
+const int FP_AMBIGUOUS = 5
+
+barrierEvent(int dir, float target, float adverse, float o, float h, float l) =>
+    bool hitTarget = dir == PATH_LONG ? h >= target : l <= target
+    bool hitAdverse = dir == PATH_LONG ? l <= adverse : h >= adverse
+    dir * (o - target) > 0 ? FP_GAP_TARGET : dir * (o - adverse) < 0 ? FP_GAP_INVALID : o == target ? FP_TOUCH : o == adverse ? FP_INVALID : hitTarget and hitAdverse ? FP_AMBIGUOUS : hitTarget ? FP_TOUCH : hitAdverse ? FP_INVALID : FP_NONE
+
+// Opening gaps have priority. A known contact and a closing breach can coexist.
+structuralOutcome(StructuralPath p) =>
+    bool crossedOpen = p.dir * (open - p.finalPrice) > 0
+    bool reached = low <= p.finalPrice and high >= p.finalPrice
+    bool failed = p.dir * (close - p.invalidation) <= 0
+    crossedOpen ? PATH_GAPPED : reached ? (failed ? PATH_BOTH : PATH_TARGET) : failed ? PATH_INVALID : 0
+
+invalidTick5(StructuralPath p) =>
+    float nearest = math.round_to_mintick(p.invalidation)
+    // Use the very same comparison as the close rule, including exact ticks.
+    p.dir * (nearest - p.invalidation) <= 0 ? nearest : math.round_to_mintick(nearest - p.dir * syminfo.mintick)
+
+// Confirmed geometry and frozen visit evidence. Stage zero is always proximal.
+price51(StructuralPath p, int step) =>
+    step == 0 ? p.initial43 : step == 1 ? mid43(p.destination) : p.dir == 1 ? p.destination.hi : p.destination.lo
+
+evidence51(StructuralPath p, int step) =>
+    int n = step == 0 ? p.n43 : p.middleHits43
+    int hits = step == 0 ? p.middleHits43 : p.farHits43
+    float rate = n > 0 ? float(hits) / n : 0.0
+    n == 0 ? 1.30 : n < DEPTH_MIN43 ? 1.0 : rate < 0.20 ? 1.60 : rate < 0.40 ? 1.25 : rate >= DEPTH_RATE43 ? 0.85 : 1.0
+
+// Only a prospective, untouched objective can survive the close. A session
+// that traversed the midpoint can qualify directly for the far edge.
+dailyDepth51(StructuralPath p) =>
+    int d = p.dir
+    float extreme = d == 1 ? high : low
+    int next = p.stage43 + 1
+    if next == 1 and d * (extreme - mid43(p.destination)) >= 0
+        next := 2
+    bool ok = false
+    if next <= 2 and ticks43(p.destination.hi - p.destination.lo) >= 2 and d * ((d == 1 ? low : high) - p.invalidation) > 0
+        float goal = price51(p, next)
+        float edge = price51(p, next - 1)
+        float factor = evidence51(p, next - 1)
+        float span = math.abs(goal - edge)
+        float margin = math.max(syminfo.mintick, math.min(0.20 * span, 0.035 * nz(priorAtr, p.startAtr)) * calibrationScale * factor)
+        float width = math.max(high - low, syminfo.mintick)
+        float finish = d * (extreme - close) / width
+        bool power = d * (close - open) >= 0.65 * width and finish <= 0.20 and width > 1.5 * nz(priorAtr, p.startAtr)
+        bool quality = factor >= 1.60 ? power : factor > 1.0 ? d * (close - open) > 0 and finish <= 0.35 : finish <= 0.55
+        ok := quality and d * (close - edge) >= margin and d * (goal - extreme) > syminfo.mintick * 0.5
+        if ok
+            p.stage43 := next
+            p.stagesBar43 := bar_index
+            p.finalPrice := goal
+    ok
+
+advancePath(StructuralPath p) =>
+    if p.state == PATH_ACTIVE
+
+        int event = barrierEvent(p.dir, p.finalPrice, p.invalidation, open, high, low)
+        p.uncertain := p.uncertain or event == FP_AMBIGUOUS
+        int outcome = structuralOutcome(p)
+        p.mfe := math.max(p.mfe, (p.dir == 1 ? high - p.startPrice : p.startPrice - low) / p.startAtr)
+        if outcome == PATH_TARGET and dailyDepth51(p)
+            outcome := 0
+        else if outcome == 0 and p.stage43 > 0 and p.dir * (close - p.initial43) < 0
+            outcome := PATH_REJECT43
+        if outcome != 0
+            p.state := outcome
+            p.endBar := bar_index
+    p.state
+
+// Behavioral memory still describes yesterday at the point of navigation.
+// A non-contact session rearms a physical visit. Gap-only seeds are separate
+// events and still require the original approach and crossing conditions.
+seedRearmed(Zone z, int dir) =>
+    int lastSeed = dir == PATH_LONG ? z.lastSeedUp : z.lastSeedDown
+    bool continuing = touchesZone(z, high, low) and not na(z.lastTouchBar) and z.lastTouchBar == bar_index - 1
+    not continuing or na(lastSeed) or na(z.visitStartBar) or lastSeed < z.visitStartBar
+
+// Shared D1 candidate transition. Keep LONG then SHORT processing order.
+stepDailyCandidate(array<Occupied> pool, StructuralPath pending, int dir, float a, float ctxLo, float ctxHi) =>
+    StructuralPath candidate = pending
+    int reason = candidateStatus(pool, candidate, a)
+    int refused = 0
+    if candidate.state == PATH_DEVELOPING and reason != 6 and reason != 7
+        candidate := newStructuralPath()
+    if reason != 7
+        [seed, why] = seedCandidate(pool, dir, a, ctxLo, ctxHi)
+        if seed.state == PATH_DEVELOPING
+            int freshReason = candidateStatus(pool, seed, a)
+            bool differentSource = candidate.state != PATH_DEVELOPING or seed.source.id != candidate.source.id
+            bool seedAllowed = seedRearmed(seed.source, dir)
+            bool replacementOK = candidate.state != PATH_DEVELOPING or freshReason == 7
+            if (freshReason == 6 or freshReason == 7) and differentSource and seedAllowed and replacementOK
+                candidate := seed
+                Zone seeded = seed.source
+                if dir == PATH_LONG
+                    seeded.lastSeedUp := bar_index
+                else
+                    seeded.lastSeedDown := bar_index
+                reason := freshReason
+            else if candidate.state != PATH_DEVELOPING
+                reason := not seedAllowed and (freshReason == 6 or freshReason == 7) ? 12 : freshReason
+                refused := reason == 12 ? 1 : 0
+        else if reason == 0
+            reason := why
+    [candidate, reason, refused]
+
+float navHiRaw = ta.highest(high[1], 63)
+float navLoRaw = ta.lowest(low[1], 63)
+float navHi = bar_index >= 63 ? navHiRaw : na
+float navLo = bar_index >= 63 ? navLoRaw : na
+float navAtr = priorAtr
+// Manage the active route and its developing alternatives.
+type Engine5
+    StructuralPath route
+    StructuralPath up
+    StructuralPath down
+    StructuralPath rival
+    int lastSwap = na
+    float formerTarget = na
+    float formerStop = na
+
+var Engine5 main5 = Engine5.new(newStructuralPath(), newStructuralPath(), newStructuralPath(), newStructuralPath())
+var array<Occupied> activeMap51 = array.new<Occupied>()
+int priorDirection41 = main5.route.state == PATH_ACTIVE ? main5.route.dir : 0
+
+start5(Engine5 e, StructuralPath p) =>
+    e.route := confirmCandidate(p, navAtr)
+    e.up := newStructuralPath()
+    e.down := newStructuralPath()
+    e.rival := newStructuralPath()
+    e.route.state
+
+// A provisional role has no directional influence on replacement.
+roleEdge58(PolarityStats st) =>
+    polEffectiveN(st) >= 5 ? (nz(polScore(st), 50.0) - 50.0) / 50.0 : 0.0
+
+// 0 intact, 1 correction, 2 weakening, 3 structural pressure.
+stress58(float giveback, float net, float move, float origin, bool fragile) =>
+    bool broken = origin < -0.10 and net < 0
+    bool pressure = giveback >= 0.85 and net <= -0.20 and (move <= -0.15 or fragile)
+    bool fading = giveback >= 0.60 and (net <= 0 or move <= -0.10 or fragile)
+    broken or pressure ? 3 : fading ? 2 : giveback >= 0.35 and move < 0 ? 1 : 0
+
+// Relative directional progress and prior source evidence. M15 has no vote.
+strength5(StructuralPath p) =>
+    float progress = p.dir * (close - p.fromEdge) / p.startAtr
+    float edge = roleEdge58(polSide(p.source, p.dir))
+    0.7 * math.max(-1.0, math.min(1.0, progress)) + 0.3 * edge
+
+challenge5(Engine5 e, array<Occupied> pool) =>
+    StructuralPath p = e.route
+    int d = -p.dir
+    StructuralPath r = e.rival
+    [nextRival, status, refused] = stepDailyCandidate(pool, r, d, navAtr, navLo, navHi)
+    r := nextRival
+    e.rival := r
+    bool ready = status == 7 and r.state == PATH_DEVELOPING
+    bool cooled = na(e.lastSwap) or bar_index - e.lastSwap >= 5
+    float lead = p.stress58 == 3 ? 0.25 : 0.35
+    bool better = ready and strength5(r) - strength5(p) >= lead
+    if r.state == PATH_DEVELOPING
+        r.backing := better ? r.backing + 1 : 0
+    if cooled and better and r.backing >= 2 and p.weakDays >= 2 and p.stage43 == 0 and not p.source.retired and r.source.life != WEAK5 and r.destination.life != WEAK5
+        p.state := PATH_REPLACED
+        p.endBar := bar_index
+        e.formerTarget := p.finalPrice
+        e.formerStop := invalidTick5(p)
+        e.lastSwap := bar_index
+        r.replacedIn := true
+        start5(e, r)
+    e.route.state
+
+daily5(Engine5 e, array<Occupied> pool) =>
+    StructuralPath p = e.route
+    if p.state == PATH_ACTIVE
+        advancePath(p)
+        if p.state != PATH_ACTIVE
+            e.rival := newStructuralPath()
+        else
+            float net = p.dir * (close - p.startPrice) / p.startAtr
+            float move = p.dir * (close - close[1]) / p.startAtr
+            float origin = p.dir * (close - p.fromEdge) / p.startAtr
+            bool fragile = p.source.life == WEAK5 or roleEdge58(polSide(p.source, p.dir)) <= -0.30
+            p.stress58 := stress58(p.mfe - net, net, move, origin, fragile)
+            bool weak = p.stress58 >= 2
+            p.weakDays := weak ? p.weakDays + 1 : 0
+            if navAtr > 0 and p.stage43 == 0
+                challenge5(e, pool)
+            else
+                e.rival := newStructuralPath()
+    else if navAtr > 0
+        [u, ur, uf] = stepDailyCandidate(pool, e.up, 1, navAtr, navLo, navHi)
+        [v, vr, vf] = stepDailyCandidate(pool, e.down, -1, navAtr, navLo, navHi)
+        e.up := u
+        e.down := v
+        if ur == 7 and vr == 7
+            e.up := newStructuralPath()
+            e.down := newStructuralPath()
+        else if ur == 7 or vr == 7
+            start5(e, ur == 7 ? u : v)
+    e.route.state
+
+refresh5(Engine5 e, array<Occupied> pool) =>
+    if e.up.state == PATH_DEVELOPING and not candidateStructure(pool, e.up)
+        e.up := newStructuralPath()
+    if e.down.state == PATH_DEVELOPING and not candidateStructure(pool, e.down)
+        e.down := newStructuralPath()
+    if e.rival.state == PATH_DEVELOPING and not candidateStructure(pool, e.rival)
+        e.rival := newStructuralPath()
+    e.route.state
+
+clock42(int stamp) =>
+    hour(stamp, syminfo.timezone) * 60 + minute(stamp, syminfo.timezone)
+
+breakKey42(int a, int b) =>
+    int key = na
+    if not na(a) and not na(b) and b > a
+        int start = clock42(a)
+        int finish = clock42(b)
+        int minutes = (finish - start + 1440) % 1440
+        if minutes > 0 and minutes <= 720 and b - a == minutes * 60000
+            key := start * 1440 + finish
+    key
+
+// One shared request. ATR belongs to the preceding M15 bar.
+[ts, tc, os, hs, ls, cs, units51] = request.security_lower_tf(syminfo.tickerid, "15", [time, time_close, open, high, low, close, ta.atr(14)[1]], ignore_invalid_timeframe = true)
+
+// A recurring exchange-local time window is a diagnostic hint only.
+// Every discontinuity requires two fresh bars, including scheduled pauses.
+const int SLOT52 = 900000
+var array<int> windows52 = array.new<int>()
+
+type Feed52
+    array<int> runs
+    int received = 0
+    int accepted = 0
+    int rejected = 0
+    int gaps = 0
+    int missing = 0
+    int tail = 0
+    int left = 0
+    int last = na
+    int first = na
+    int window = -1
+    bool ready = false
+    bool stale = false
+    bool broken = false
+    string cause = ""
+    string state = ""
+    string note = ""
+
+recurs52(int key, array<int> history) =>
+    int votes = 0
+    if key >= 0 and array.size(history) == 5
+        for item in history
+            votes += item == key ? 1 : 0
+    votes >= 4
+
+// The tuple is atomic. Zero marks an unusable or still-forming intrabar.
+// Positive values count consecutive accepted bars, restarting at every gap.
+validate52(bool scan, array<int> starts, array<int> ends, array<float> opens, array<float> highs, array<float> lows, array<float> closes, array<float> units, int slot, array<int> history) =>
+    int n = scan ? array.size(starts) : 0
+    Feed52 q = Feed52.new(array.new<int>(n, 0))
+    q.received := n
+    int cursor = time
+    if n > 0
+        for i = 0 to n - 1
+            int t = array.get(starts, i)
+            int endT = array.get(ends, i)
+            if not barstate.isconfirmed and (endT > timenow or (not barstate.isrealtime and i == n - 1))
+                break
+            float o = array.get(opens, i)
+            float h = array.get(highs, i)
+            float l = array.get(lows, i)
+            float c = array.get(closes, i)
+            float unit = array.get(units, i)
+            bool badTime = na(t) or na(endT) or t < cursor or endT > time_close or endT <= t or endT - t > slot
+            bool badPrice = na(o) or na(h) or na(l) or na(c) or h < math.max(o, c) or l > math.min(o, c)
+            if badTime or badPrice or na(unit) or unit <= 0
+                q.rejected += 1
+                q.cause := badTime ? "Time conflict" : badPrice ? "Invalid OHLC" : "ATR unavailable"
+                q.tail := 0
+                q.broken := true
+                if not badTime and t == cursor
+                    cursor := endT
+                continue
+            if na(q.first)
+                q.first := t
+            if t > cursor
+                q.gaps += 1
+                q.missing += int(math.floor((t - cursor) / slot))
+                q.window := nz(breakKey42(cursor, t), -1)
+                q.cause := na(q.last) ? "Late start" : recurs52(q.window, history) ? "Recurring break" : "Time gap"
+                q.tail := 0
+                q.broken := true
+            cursor := endT
+            q.last := endT
+            q.accepted += 1
+            if q.tail == 0
+                q.left := i
+            q.tail += 1
+            array.set(q.runs, i, q.tail)
+    q.stale := q.accepted > 0 and (barstate.isconfirmed ? q.last < time_close : barstate.isrealtime and timenow - q.last >= slot)
+    if n == 0
+        q.state := "NO DATA"
+        q.note := "Empty feed"
+    else if q.tail == 0
+        q.state := q.rejected > 0 ? "DATA GAP" : "WAITING"
+        q.note := q.rejected > 0 ? q.cause : "Await close"
+    else if q.stale
+        q.state := "DATA GAP"
+        q.note := "Last close delayed"
+        q.missing += int(math.floor(((barstate.isconfirmed ? time_close : math.min(time_close, timenow)) - q.last) / slot))
+    else if q.broken and q.tail < 2
+        q.state := q.cause == "Recurring break" ? "SESSION BREAK" : "RECOVERING"
+        q.note := "1 of 2 closed"
+    else if na(navAtr) or navAtr <= 0
+        q.state := "WAITING"
+        q.note := "D1 ATR unavailable"
+    else
+        q.ready := true
+    q
+
+bool replay5 = useM15 and barstate.islast
+bool scan52 = useM15 and (barstate.islast or not barstate.isconfirmed or bar_index >= last_bar_index - 6)
+remember53(Feed52 q, array<int> history) =>
+    bool complete = q.first == time and q.last == time_close and q.rejected == 0 and q.gaps == 1
+    array.push(history, complete ? q.window : -1)
+    if array.size(history) > 5
+        array.shift(history)
+    array.size(history)
+
+Feed52 feed52 = validate52(scan52, ts, tc, os, hs, ls, cs, units51, SLOT52, windows52)
+if scan52 and barstate.isconfirmed
+    remember53(feed52, windows52)
+
+// Native H1 bars, separate session clock. Reuse the same validity rules.
+const int HOUR53 = 3600000
+var array<int> windowsH53 = array.new<int>()
+type Hours53
+    Feed52 feed
+    array<int> starts
+    array<int> ends
+    array<float> closes
+    array<float> units
+
+Hours53 hours53 = na
+if hourOn53
+    [ht, he, ho, hh, hl, hc, hu] = request.security_lower_tf(syminfo.tickerid, "60", [time, time_close, open, high, low, close, ta.atr(14)[1]], ignore_invalid_timeframe = true)
+    Feed52 hf = validate52(scan52, ht, he, ho, hh, hl, hc, hu, HOUR53, windowsH53)
+    if scan52 and barstate.isconfirmed
+        remember53(hf, windowsH53)
+    hours53 := Hours53.new(hf, ht, he, hc, hu)
+
+// Only a closed, full hour at or after this step can protect it.
+// Never inspect the final feed status to decide an earlier M15 event.
+vote53(Hours53 book, int atTime, int since, int d, float edge, float span) =>
+    int vote = 0
+    if not na(book) and not na(since)
+        Feed52 q = book.feed
+        int k = q.received - 1
+        // Use binary search for validated, chronological data.
+        // Scan backward when any observation is missing or incomplete.
+        if q.accepted == q.received and q.received >= 8
+            int left60 = 0
+            int right60 = q.received
+            while left60 < right60
+                int mid60 = int(math.floor((left60 + right60) * 0.5))
+                if array.get(book.ends, mid60) <= atTime
+                    left60 := mid60 + 1
+                else
+                    right60 := mid60
+            k := left60 - 1
+        while k >= 0
+            int stamp = array.get(book.ends, k)
+            if not na(stamp) and stamp <= atTime
+                int run = array.get(q.runs, k)
+                int start = array.get(book.starts, k)
+                bool valid = run >= 2 or (run == 1 and k == 0 and start == time)
+                if valid and stamp >= since and atTime - stamp < HOUR53 and stamp - start == HOUR53
+                    float margin = math.max(syminfo.mintick, math.min(0.10 * array.get(book.units, k) * calibrationScale, 0.25 * span))
+                    float distance = d * (array.get(book.closes, k) - edge)
+                    vote := distance >= margin ? 1 : distance <= -margin ? -1 : 2
+                break
+            k -= 1
+    vote
+
+type Flow51
+    int base
+    int step
+    bool partial = false
+    bool gap = false
+    bool rejected = false
+    bool watch = false
+    int lastKind = 0
+    bool passed = false
+    bool crossedOnly = false
+    int since = na
+    int holdUntil = na
+    int hourly = 0
+    bool lostHour = false
+    int entryKind58 = 0
+    float bestLeft58 = na
+
+// Signed coordinates make long and short rules identical. The previous
+// close and its margin must both originate from the same uninterrupted leg.
+decision51(int d, float edge, float margin, float unit, float o, float h, float l, float c, float prev, float priorMargin, bool strict, bool withdrawal) =>
+    float span = math.max(h - l, syminfo.mintick)
+    float best = d == 1 ? h : l
+    float worst = d == 1 ? l : h
+    float body = d * (c - o)
+    float tail = d * (best - c)
+    bool beyond = d * (c - edge) >= margin
+    bool armed = not na(prev) and d * (prev - edge) >= priorMargin
+    bool impulse = span > 1.5 * unit and body >= 0.65 * span and tail <= 0.20 * span and d * (c - edge) >= 2.0 * margin
+    bool test = armed and d * (worst - edge) <= margin and body > 0 and tail <= 0.30 * span and d * (c - worst) >= 2.0 * margin
+    bool trend = armed and (withdrawal or (d * (c - prev) > 0 and tail <= 0.40 * span and not strict))
+    beyond ? (impulse ? 2 : test ? 3 : trend ? 1 : 0) : 0
+
+// Only a routine two-close continuation can be vetoed by repeated rejection.
+// A compact approach reduces the normal margin, never a strict historical gate.
+holdSlots58(int kind, float relativeVol, float adverseUnits, float remainingUnits) =>
+    int slots = kind == 2 or kind == 3 ? 4 : 3
+    slots -= relativeVol >= 0.18 ? 1 : 0
+    slots -= adverseUnits >= 0.75 ? 1 : 0
+    slots -= remainingUnits <= 1.5 ? 1 : 0
+    math.max(1, slots)
+
+// Rebuild from the day-start D1 snapshot on every update. No varip state,
+// tick accumulation, or access to the completed daily high/low in the loop.
+replay51(StructuralPath p, Feed52 q, Hours53 book) =>
+    Flow51 f = Flow51.new(p.stage43, p.stage43)
+    int d = p.dir
+    int n = q.received
+    int cooldown = 0
+    bool recovering = false
+    float prev = na
+    float prevUp = na
+    float prevDown = na
+    float peak = d * open
+    float pending = na
+    int rejects58 = 0
+    int age58 = 0
+    int tight58 = 0
+    float lastSpan58 = na
+    f.gap := d * (open - p.finalPrice) > 0
+    if n > 0 and not f.gap and not na(navAtr) and navAtr > 0
+        for i = 0 to n - 1
+            int run = array.get(q.runs, i)
+            if run == 0
+                continue
+            bool restart = run == 1 and (i > 0 or array.get(ts, i) != time)
+            if restart
+                rejects58 := 0
+                age58 := 0
+                tight58 := 0
+                lastSpan58 := na
+                f.entryKind58 := 0
+                f.bestLeft58 := na
+                prev := na
+                prevUp := na
+                prevDown := na
+                f.watch := false
+                f.lostHour := false
+                recovering := true
+                f.holdUntil := na
+                f.since := array.get(tc, i)
+            float o = array.get(os, i)
+            float h = array.get(hs, i)
+            float l = array.get(ls, i)
+            float c = array.get(cs, i)
+            float unit = array.get(units51, i)
+            float edge = price51(p, f.step)
+            float goal = price51(p, math.min(2, f.step + 1))
+            float back = price51(p, math.max(0, f.step - 1))
+            float nextUnseen = peak < d * edge ? edge : peak < d * goal ? goal : price51(p, 2)
+            if not restart and peak < d * nextUnseen and d * o > d * nextUnseen
+                f.gap := true
+                break
+            peak := math.max(peak, d * (d == 1 ? h : l))
+            if not na(pending) and peak >= d * pending
+                f.passed := true
+                f.crossedOnly := not (l <= pending and h >= pending)
+                pending := na
+            // A later accepted bar can establish contact at the current stage.
+            if f.crossedOnly and l <= edge and h >= edge
+                f.crossedOnly := false
+            float factor = evidence51(p, f.step)
+            float band = math.min(unit, 0.25 * nz(priorAtr, p.startAtr)) * calibrationScale
+            float up = math.max(syminfo.mintick, math.min(0.15 * band * factor, 0.30 * math.abs(goal - edge)))
+            float range58 = math.max(h - l, syminfo.mintick)
+            float lead58 = d * ((d == 1 ? h : l) - edge)
+            float dist58 = d * (c - edge)
+            bool repel58 = lead58 >= 0 and dist58 <= 0 and lead58 - dist58 >= 0.45 * range58
+            bool compact58 = dist58 <= 0 and dist58 >= -0.35 * unit and range58 <= 0.85 * unit and range58 <= nz(lastSpan58, unit)
+            if tight58 >= 2 and rejects58 == 0 and factor <= 1.0
+                up := math.max(syminfo.mintick, 0.90 * up)
+            float backUp = math.max(syminfo.mintick, math.min(0.15 * band * evidence51(p, math.max(0, f.step - 1)), 0.30 * math.abs(edge - back)))
+            float down = math.max(backUp + syminfo.mintick, math.min(0.25 * band, 0.45 * math.abs(edge - back)))
+            int push = decision51(d, edge, up, unit, o, h, l, c, prev, prevUp, factor >= 1.60, false)
+            if (push == 1 or push == 3) and rejects58 >= 2 and dist58 < 2.0 * up
+                push := 0
+            age58 := repel58 ? 3 : math.max(0, age58 - 1)
+            rejects58 := repel58 ? math.min(2, rejects58 + 1) : age58 == 0 ? 0 : rejects58
+            tight58 := compact58 and not repel58 ? tight58 + 1 : 0
+            lastSpan58 := range58
+            int pull = decision51(-d, back, down, unit, o, h, l, c, prev, prevDown, false, true)
+            int priorStep = f.step
+            bool canPull = f.step > f.base
+            if canPull
+                f.bestLeft58 := math.max(0.0, math.min(nz(f.bestLeft58, math.abs(edge - back)), d * (edge - c)))
+            f.watch := canPull and d * (c - back) < 0
+            prev := c
+            prevUp := up
+            prevDown := down
+            if recovering and run >= 2
+                recovering := false
+            int stamp = array.get(tc, i)
+            int vote = canPull and not na(book) ? vote53(book, stamp, f.since, d, back, math.abs(edge - back)) : 0
+            bool adverse = d * (c - back) <= -down
+            bool expired = not na(f.holdUntil) and stamp >= f.holdUntil
+            bool resume = not na(f.holdUntil) and adverse and (vote != 1 or expired)
+            if not adverse
+                f.holdUntil := na
+            bool shield = vote == 1 and pull != 2 and not expired
+            if cooldown > 0
+                cooldown -= 1
+                prev := na
+            else if recovering
+                f.watch := false
+            else if canPull and pull > 0 and shield
+                if na(f.holdUntil)
+                    int slots58 = holdSlots58(f.entryKind58, unit / navAtr, -d * (c - back) / unit, f.bestLeft58 / unit)
+                    f.holdUntil := stamp + slots58 * SLOT52
+            else if canPull and (pull > 0 or resume)
+                f.lostHour := vote == -1
+                f.holdUntil := na
+                f.since := stamp
+                f.passed := true
+                f.crossedOnly := false
+                f.step -= 1
+                pending := na
+                f.rejected := true
+                f.watch := false
+                cooldown := 2
+                prev := na
+            else if f.step < 2 and push > 0
+                f.since := stamp
+                f.holdUntil := na
+                f.lostHour := false
+                f.step += 1
+                f.rejected := false
+                f.watch := false
+                prev := na
+                f.passed := peak >= d * goal
+                f.crossedOnly := f.passed and restart and d * o > d * goal and not (l <= goal and h >= goal)
+                if not f.passed
+                    pending := goal
+                    f.lastKind := push
+            if f.step != priorStep
+                f.entryKind58 := f.step > priorStep ? push : 0
+                f.bestLeft58 := f.step > priorStep ? math.max(0.0, d * (goal - c)) : na
+                rejects58 := 0
+                age58 := 0
+                tight58 := 0
+                lastSpan58 := na
+            if not na(book) and f.step > f.base
+                float held = price51(p, f.step - 1)
+                f.hourly := f.step == priorStep ? vote : vote53(book, stamp, f.since, d, held, math.abs(price51(p, f.step) - held))
+            else
+                f.hourly := 0
+    f.partial := not q.ready
+    f
+
+StructuralPath opening51 = main5.route
+bool enabled51 = useM15 and adaptive51 and not barstate.isconfirmed and opening51.state == PATH_ACTIVE and opening51.stage43 < 2 and ticks43(opening51.destination.hi - opening51.destination.lo) >= 2
+Flow51 flow51 = enabled51 ? replay51(opening51, feed52, hours53) : Flow51.new(opening51.stage43, opening51.stage43)
+
+
+if barstate.isconfirmed
+    daily5(main5, activeMap51)
+StructuralPath path = main5.route
+bool preview51 = enabled51 and not barstate.isconfirmed and flow51.step > flow51.base
+// Use the observable D1 extreme only at display time. Never feed a final
+// session high or low into the historical M15 transition loop.
+bool uncertain52 = preview51 and (flow51.crossedOnly or (feed52.broken and not flow51.passed and path.dir * ((path.dir == 1 ? high : low) - price51(path, flow51.step)) >= 0))
+int stage51 = preview51 ? flow51.step : path.stage43
+float target51 = preview51 ? price51(path, stage51) : path.finalPrice
+
+// Capture individual prices before visits, insertions, retirement and map rebuilds.
+array<float> structural42 = array.new<float>()
+if replay5
+    for z in byLow
+        if z.life != SLEEP5
+            array.push(structural42, z.lo)
+            if z.hi != z.lo
+                array.push(structural42, z.hi)
+                array.push(structural42, mid43(z))
+    array.sort(structural42, order.ascending)
+array<Occupied> priorMap41 = replay5 ? array.copy(activeMap51) : array.new<Occupied>()
+bool membership5 = false
+
+// Causal behavior. Every visit is one contiguous run of intersecting D1 bars.
+// A departure is only known on the first non-intersecting confirmed bar.
+// A three-session excursion starts after that departure. Interrupted observations
+// are counted separately and excluded from the complete-sample mean.
+// No ordering of movements inside a D1 candle is inferred.
+if barstate.isconfirmed and not na(close[1])
+    float sweepLo = math.min(low, close[1])
+    float sweepHi = math.max(high, close[1])
+    int j = array.size(followUps) - 1
+    while j >= 0
+        Zone z = array.get(followUps, j)
+        bool interrupted = touchesZone(z, sweepHi, sweepLo)
+        if z.retired or interrupted
+            if not z.retired
+                z.interruptedSamples += 1
+                // Retest/gap bar excluded: observed pre-retest excursion only.
+                if z.polarityFollowValid
+                    polExcursion(polSide(z, z.followSide), z.polarityPeak, true)
+            z.followSide := 0
+            array.remove(followUps, j)
+        else
+            float excursion = z.followSide == 1 ? high - z.hi : z.lo - low
+            z.followPeak := math.max(z.followPeak, math.max(0.0, excursion / z.followAtr))
+            z.polarityPeak := math.max(z.polarityPeak, math.max(0.0, excursion / z.followAtr))
+            if bar_index - z.followStart >= 3
+                z.previousReaction := z.lastReaction
+                z.lastReaction := z.followPeak
+                z.reactionSamples += 1
+                z.reactionMean := nz(z.reactionMean, 0.0) + (z.followPeak - nz(z.reactionMean, 0.0)) / z.reactionSamples
+                if z.polarityFollowValid
+                    polExcursion(polSide(z, z.followSide), z.polarityPeak, false)
+                z.followSide := 0
+                array.remove(followUps, j)
+        j -= 1
+    j := array.size(activeVisits) - 1
+    while j >= 0
+        Zone z = array.get(activeVisits, j)
+        if z.retired or not touchesZone(z, high, low)
+            if not z.retired
+                int exitSide = sideOf(z, close)
+                z.previousPen := z.lastPen
+                z.lastPen := z.visitPen
+                z.lastVisitBars := z.lastTouchBar - z.visitStartBar + 1
+                bool polarityKnown = z.visitSide != 0 and exitSide != 0 and not z.polarityVisitAmbiguous
+                bool gapDeparture = polarityKnown and exitSide == -z.visitSide and not z.visitCrossed and sideOf(z, close[1]) != exitSide and sideOf(z, open) == exitSide
+                if gapDeparture
+                    // Resolve the visit without treating an overnight skip as a physical passage.
+                    polGap(polSide(z, z.visitSide))
+                    z.polarityUnknownVisits += 1
+                    polarityKnown := false
+                else if polarityKnown
+                    polVisit(polSide(z, z.visitSide), exitSide == z.visitSide, z.visitCrossed, z.visitPen)
+                    commitDepth43(z)
+                    bool changed5 = life5(z, exitSide == z.visitSide, priorAtr)
+                    membership5 := membership5 or changed5
+                else
+                    z.polarityUnknownVisits += 1
+                if z.visitSide == 0 or exitSide == 0
+                    z.unresolved += 1
+                else if exitSide == z.visitSide
+                    z.rejections += 1
+                    if not na(priorAtr) and priorAtr > 0
+                        z.followSide := exitSide
+                        z.followStart := bar_index
+                        z.followAtr := priorAtr
+                        z.followPeak := 0.0
+                        // The departure bar is entirely outside the zone. Its
+                        // excursion is known, unlike the path inside a touch bar.
+                        float depPeak = exitSide == 1 ? high - z.hi : z.lo - low
+                        z.polarityPeak := math.max(0.0, depPeak / priorAtr)
+                        z.polarityFollowValid := polarityKnown
+                        array.push(followUps, z)
+                else
+                    z.passages += 1
+                resolvedVisits += 1
+                z.visitSide := 0
+                z.visitPen := na
+                z.visitCrossed := false
+                z.polarityVisitAmbiguous := false
+            array.remove(activeVisits, j)
+        j -= 1
+    // Query the smaller side of two ordered indexes. A gap across a zone is
+    // recorded as a crossing, not a physical touch. No full-history redraw loop.
+    int stopLow = bound(byLow, sweepHi, false, true)
+    int startHigh = bound(byHigh, sweepLo, true, false)
+    bool scanLow = stopLow <= array.size(byHigh) - startHigh
+    int first = scanLow ? 0 : startHigh
+    int stop = scanLow ? stopLow : array.size(byHigh)
+    observedCandidates := stop - first
+    if stop > first
+        for i = first to stop - 1
+            Zone z = scanLow ? array.get(byLow, i) : array.get(byHigh, i)
+            if touchesZone(z, sweepHi, sweepLo)
+                bool touched = touchesZone(z, high, low)
+                int afterSide = sideOf(z, close)
+                if touched
+                    bool continuation = not na(z.lastTouchBar) and z.lastTouchBar == bar_index - 1
+                    if not continuation
+                        z.visits += 1
+                        z.visitSide := z.lastSide
+                        z.visitCrossed := false
+                        // Previous close and opening lie on opposite sides:
+                        // a gap crossed before the first physical contact.
+                        // Do not infer the original approach from this D1 candle.
+                        z.polarityVisitAmbiguous := z.visitSide != 0 and sideOf(z, open) == -z.visitSide
+                        z.visitStartBar := bar_index
+                        z.visitPen := penetration(z, z.visitSide, high, low)
+                        array.push(activeVisits, z)
+                    else
+                        // A continuation opening across the entire zone before a new
+                        // contact makes a first crossing unclassifiable by Daily OHLC.
+                        if z.visitSide != 0 and not z.visitCrossed and sideOf(z, close[1]) != -z.visitSide and sideOf(z, open) == -z.visitSide
+                            z.polarityVisitAmbiguous := true
+                        float pen = penetration(z, z.visitSide, high, low)
+                        if not na(pen)
+                            z.visitPen := math.max(nz(z.visitPen, pen), pen)
+                    observeDepth43(z, continuation)
+                    if z.visitSide != 0 and afterSide == -z.visitSide
+                        z.visitCrossed := true
+                    z.lastTouchBar := bar_index
+                if afterSide != 0
+                    if z.lastSide != 0 and afterSide != z.lastSide
+                        z.crossings += 1
+                        z.lastCrossBar := bar_index
+                        if not touched
+                            z.gapCrossings += 1
+                            // A departure resolving yesterday's physical visit
+                            // was already counted above; never double count it.
+                            if na(z.lastTouchBar) or z.lastTouchBar != bar_index - 1
+                                polGap(polSide(z, z.lastSide))
+                    z.lastSide := afterSide
+
+// Newly known zones become eligible for behavior tracking only on the next D1 bar.
+registerZone(Zone z, array<Zone> memory, array<Zone> lows, array<Zone> highs) =>
+    z.lastSide := sideOf(z, close)
+    // Distinct instances per role AND per zone; no shared default object.
+    z.support := newPolarityStats()
+    z.resistance := newPolarityStats()
+    array.push(memory, z)
+    insertSorted(lows, z, false)
+    insertSorted(highs, z, true)
+
+// Keep DIST before ACC when both are confirmed on the same Daily bar.
+for creationIndex = 0 to 1
+    bool dist = creationIndex == 0
+    if (dist ? newDist : newAcc)
+        Zone z = Zone.new(nextId, dist ? DIST : ACC, dist ? selectedDistLo : selectedAccLo, dist ? selectedDistHi : selectedAccHi, time[1], time_close, time, (dist ? distEvidence[1] : accEvidence[1]), (dist ? distTransition[1] : accTransition[1]), contextPosition[1], relativeVolume[1], volumePressure[1], (dist ? distAbsorption[1] : accAbsorption[1]), dataCoverage[1])
+        z.detectionProfile := selectedProfile[1]
+        registerZone(z, zones, byLow, byHigh)
+        nextId += 1
+        totalDist += dist ? 1 : 0
+        totalAcc += dist ? 0 : 1
+while array.size(zones) > memoryLimit
+    // Keep both live endpoints in the sorted indexes until D1 releases them.
+    // IDs are unique. At most two entries can be protected.
+    int victim60 = 0
+    Zone old = array.first(zones)
+    if path.state == PATH_ACTIVE
+        while old.id == path.source.id or old.id == path.destination.id
+            victim60 += 1
+            old := array.get(zones, victim60)
+    array.remove(zones, victim60)
+    old.retired := true
+    removeSorted(byLow, old, false)
+    removeSorted(byHigh, old, true)
+    evicted += 1
+
+if barstate.isconfirmed
+    if (newAcc or newDist or membership5)
+        rebuildOccupied(activeMap51, byLow)
+    refresh5(main5, activeMap51)
+
+// Fibonacci mathematics: PP = (H + L + C) / 3, PP +/- previous range * ratio.
+// Confirmed HTF tuple with one-bar offset; equal D1 uses direct chart history.
+if barstate.isfirst and enableNavigation and enableIntermediate and useFibObstacles and timeframe.in_seconds(obstacleTf) < timeframe.in_seconds("1D")
+    runtime.error("Fibonacci reference period must be at least one day.")
+// A disabled module never needs a request to an invalid custom lower timeframe.
+string safeObstacleTf = timeframe.in_seconds(obstacleTf) >= timeframe.in_seconds("1D") ? obstacleTf : "1D"
+[obstacleHtfH, obstacleHtfL, obstacleHtfC] = request.security(syminfo.tickerid, safeObstacleTf, [high[1], low[1], close[1]], lookahead = barmerge.lookahead_on)
+bool obstacleDaily = safeObstacleTf == "1D" or safeObstacleTf == "D" or safeObstacleTf == ""
+float obstacleFibH = obstacleDaily ? high[1] : obstacleHtfH
+float obstacleFibL = obstacleDaily ? low[1] : obstacleHtfL
+float obstacleFibC = obstacleDaily ? close[1] : obstacleHtfC
+float obstacleFibRange = obstacleFibH - obstacleFibL
+float obstaclePP = (obstacleFibH + obstacleFibL + obstacleFibC) / 3.0
+var array<float> obstacleRatios = array.from(0.235, 0.382, 0.500, 0.618, 0.728, 1.000, 1.235, 1.328, 1.500, 1.618)
+
+// Adaptive volume-weighted equilibrium. ER adjusts the smoothing gain; volume
+// weight is clipped relative to the preceding window, or 1 if volume is unavailable.
+// Missing volume does not suppress any level. Only prior D1 snapshots are exposed.
+float devTravel = math.sum(math.abs(ta.change(close)), deviationLength)
+float devER = devTravel > 0 ? clip01(math.abs(close - close[deviationLength]) / devTravel) : 0.0
+float devAlpha = math.min(1.0, 2.0 / (deviationLength + 1.0) * (0.5 + 1.5 * nz(devER, 0.0)))
+float devVolumeBase = ta.sma(not na(volume[1]) and volume[1] > 0 ? volume[1] : 0.0, deviationLength)
+float devVolumeCoverage = ta.sma(not na(volume[1]) and volume[1] > 0 ? 1.0 : 0.0, deviationLength)
+float devWeight = devVolumeCoverage >= 0.8 and devVolumeBase > 0 and not na(volume) and volume > 0 ? math.max(0.5, math.min(2.0, volume * devVolumeCoverage / devVolumeBase)) : 1.0
+var float devNumerator = na
+var float devDenominator = na
+devNumerator := na(devNumerator[1]) ? close * devWeight : (1.0 - devAlpha) * devNumerator[1] + devAlpha * close * devWeight
+devDenominator := na(devDenominator[1]) ? devWeight : (1.0 - devAlpha) * devDenominator[1] + devAlpha * devWeight
+float devCenter = devDenominator > 0 ? devNumerator / devDenominator : na
+// Residuals are relative to the equilibrium and ATR known before that sample.
+// Separate nonnegative tails include zero when the move is on the other side.
+float devResidual = bar_index >= deviationLength and priorAtr > 0 ? (close - devCenter[1]) / priorAtr : na
+float devUpResidual = math.max(0.0, devResidual)
+float devDnResidual = math.max(0.0, -devResidual)
+float devU1 = ta.percentile_nearest_rank(devUpResidual, deviationHistory, 60)[1]
+float devU2 = ta.percentile_nearest_rank(devUpResidual, deviationHistory, 80)[1]
+float devU3 = ta.percentile_nearest_rank(devUpResidual, deviationHistory, 95)[1]
+float devL1 = ta.percentile_nearest_rank(devDnResidual, deviationHistory, 60)[1]
+float devL2 = ta.percentile_nearest_rank(devDnResidual, deviationHistory, 80)[1]
+float devL3 = ta.percentile_nearest_rank(devDnResidual, deviationHistory, 95)[1]
+// Require a complete lagged residual window; do not synthesize warm-up bands.
+float devValidSamples = math.sum(not na(devResidual) ? 1.0 : 0.0, deviationHistory)[1]
+bool devAdaptiveReady = devValidSamples == deviationHistory and priorAtr > 0 and not na(devCenter[1])
+float visualEq = devAdaptiveReady ? devCenter[1] : na
+float visualU1 = devAdaptiveReady ? devCenter[1] + devU1 * priorAtr : na
+float visualU2 = devAdaptiveReady ? devCenter[1] + devU2 * priorAtr : na
+float visualU3 = devAdaptiveReady ? devCenter[1] + devU3 * priorAtr : na
+float visualL1 = devAdaptiveReady ? devCenter[1] - devL1 * priorAtr : na
+float visualL2 = devAdaptiveReady ? devCenter[1] - devL2 * priorAtr : na
+float visualL3 = devAdaptiveReady ? devCenter[1] - devL3 * priorAtr : na
+// Universal level reactions. IDs 0..20 = PP/Rn/Sn; 21..27 = EQ/DU/DL.
+// A family aggregates observations across epochs, never pretends that a new
+// Fibonacci grid is the old absolute price. Visits are pinned to their first
+// known level; a new grid cancels any unresolved visit. Moving levels require
+// the previous close to be on the same side of both yesterday's and today's
+// snapshots. A move of the level alone is not a physical price interaction.
+type LevelEvidence
+    PolarityStats support = na
+    PolarityStats resistance = na
+    float priorLevel = na
+    int epoch = na
+    bool engaged = false
+    bool resolved = false
+    int approach = 0
+    float anchor = na
+    float anchorAtr = na
+    float pen = 0.0
+    bool crossed = false
+    int unknown = 0
+    int followSide = 0
+    float followAnchor = na
+    float followAtr = na
+    float followPeak = 0.0
+    int followStart = na
+    int followEpoch = na
+
+var array<LevelEvidence> levelMemory = array.new<LevelEvidence>()
+if barstate.isfirst
+    for i = 0 to 27
+        LevelEvidence e = LevelEvidence.new()
+        e.support := newPolarityStats()
+        e.resistance := newPolarityStats()
+        array.push(levelMemory, e)
+
+levelSide(float price, float level) =>
+    price > level ? 1 : price < level ? -1 : 0
+
+levelName(int id) =>
+    id == 0 ? "PP" : id <= 20 ? ((id % 2 == 1 ? "R" : "S") + str.tostring(int(math.ceil(id / 2.0)))) : id == 21 ? "EQ" : id <= 24 ? "DU" + str.tostring(id - 21) : "DL" + str.tostring(id - 24)
+
+levelPrice(int id) =>
+    float p = na
+    if id <= 20
+        if not na(obstaclePP) and obstacleFibRange > 0
+            if id == 0
+                p := obstaclePP
+            else
+                int ratioIndex = int(math.floor((id - 1) / 2.0))
+                p := obstaclePP + (id % 2 == 1 ? 1.0 : -1.0) * obstacleFibRange * array.get(obstacleRatios, ratioIndex)
+    else
+        p := id == 21 ? visualEq : id == 22 ? visualU1 : id == 23 ? visualU2 : id == 24 ? visualU3 : id == 25 ? visualL1 : id == 26 ? visualL2 : visualL3
+    math.round_to_mintick(p)
+
+// Chart tips stay short even when many captions are grouped.
+levelTip43(int id) =>
+    id == 0 ? "Central pivot" : id <= 20 ? (id % 2 == 1 ? "Fibonacci resistance" : "Fibonacci support") : id == 21 ? "Adaptive equilibrium" : id <= 24 ? "Upper deviation" : "Lower deviation"
+
+resetLevelVisit(LevelEvidence e) =>
+    e.engaged := false
+    e.resolved := false
+    e.approach := 0
+    e.anchor := na
+    e.anchorAtr := na
+    e.pen := 0.0
+    e.crossed := false
+    e.engaged
+
+updateLevelEvidence(LevelEvidence e, float p, int epoch, float a, bool moving, bool singleSession) =>
+    bool rollover = na(e.epoch) or e.epoch != epoch
+    // Follow the same departure + three subsequent sessions as A/D polarity.
+    // Freeze the touched price and departure ATR; moving bands cannot create
+    // a fictitious crossing or excursion. Rollover truncates except for Daily
+    // Fibonacci, whose frozen expired price is a historical reference only.
+    if e.followSide != 0
+        float sweepLo = math.min(low, close[1])
+        float sweepHi = math.max(high, close[1])
+        bool interrupted = (not singleSession and epoch != e.followEpoch) or na(p) or na(close[1]) or (sweepLo <= e.followAnchor and sweepHi >= e.followAnchor)
+        PolarityStats followStats = e.followSide == 1 ? e.support : e.resistance
+        if interrupted
+            polExcursion(followStats, e.followPeak, true)
+            e.followSide := 0
+        else
+            float favorable = e.followSide == 1 ? high - e.followAnchor : e.followAnchor - low
+            e.followPeak := math.max(e.followPeak, math.max(0.0, favorable / e.followAtr))
+            if bar_index - e.followStart >= 3
+                polExcursion(followStats, e.followPeak, false)
+                e.followSide := 0
+    if rollover or na(p) or na(a) or a <= 0
+        if e.engaged and not e.resolved
+            e.unknown += 1
+        resetLevelVisit(e)
+    if not na(p) and not na(a) and a > 0 and not na(close[1])
+        bool contact = low <= p and high >= p
+        // Resolve an existing physical visit only on a fully clear session.
+        // As with A/D, the departure bar itself contributes to the peak.
+        if e.engaged and not e.resolved and e.approach != 0
+            bool anchorContact = low <= e.anchor and high >= e.anchor
+            if anchorContact
+                bool ambiguousOpen = not e.crossed and levelSide(close[1], e.anchor) != -e.approach and levelSide(open, e.anchor) == -e.approach
+                if ambiguousOpen
+                    e.unknown += 1
+                    e.resolved := true
+                else
+                    float adverse = e.approach == 1 ? e.anchor - low : high - e.anchor
+                    e.pen := math.max(e.pen, clip01(math.max(0.0, adverse) / e.anchorAtr))
+                    e.crossed := e.crossed or levelSide(close, e.anchor) == -e.approach
+            else
+                int exitSide = levelSide(close, e.anchor)
+                PolarityStats st = e.approach == 1 ? e.support : e.resistance
+                bool rejected = exitSide == e.approach
+                bool gapDeparture = not rejected and not e.crossed and levelSide(close[1], e.anchor) != exitSide and levelSide(open, e.anchor) == exitSide
+                if gapDeparture
+                    e.unknown += 1
+                    polGap(st)
+                else
+                    polVisit(st, rejected, e.crossed, e.pen)
+                if rejected
+                    // At most one follow-up per family. An overlapping new
+                    // visit truncates the previous sample without double counting.
+                    if e.followSide != 0
+                        PolarityStats oldStats = e.followSide == 1 ? e.support : e.resistance
+                        polExcursion(oldStats, e.followPeak, true)
+                    float favorable = exitSide == 1 ? high - e.anchor : e.anchor - low
+                    e.followSide := exitSide
+                    e.followAnchor := e.anchor
+                    e.followAtr := a
+                    e.followPeak := math.max(0.0, favorable / a)
+                    e.followStart := bar_index
+                    e.followEpoch := epoch
+                e.resolved := true
+        // A fully clear session rearms the visit; never count a departure as
+        // a separate gap-only crossing. No second test on the same candle.
+        bool wasEngaged = e.engaged
+        if e.engaged and e.resolved and not contact and not (low <= e.anchor and high >= e.anchor)
+            resetLevelVisit(e)
+        if not e.engaged and not wasEngaged
+            int side = levelSide(close[1], p)
+            bool stableSide = side != 0 and (not moving or (not na(e.priorLevel) and levelSide(close[1], e.priorLevel) == side))
+            int openSide = levelSide(open, p)
+            if contact
+                e.engaged := true
+                e.anchor := p
+                e.anchorAtr := a
+                e.approach := stableSide and openSide == side ? side : 0
+                if e.approach == 0
+                    e.unknown += 1
+                    e.resolved := true
+                else
+                    float adverse = e.approach == 1 ? e.anchor - low : high - e.anchor
+                    e.pen := clip01(math.max(0.0, adverse) / a)
+                    e.crossed := levelSide(close, e.anchor) == -e.approach
+                    // A Daily grid expires after its only eligible session.
+                    // A clear departure close is the only causal resolution
+                    // available within its validity. Exclude the contact-bar
+                    // wick: its order relative to the touch is unknown.
+                    // Track the old price only as historical excursion, not as
+                    // an active level in the following grid.
+                    if singleSession
+                        float departure = e.approach * (close - e.anchor)
+                        float departureThreshold = math.max(syminfo.mintick, 0.02 * a)
+                        if math.abs(departure) >= departureThreshold
+                            PolarityStats st = e.approach == 1 ? e.support : e.resistance
+                            bool rejected = departure > 0
+                            polVisit(st, rejected, false, e.pen)
+                            if rejected
+                                if e.followSide != 0
+                                    PolarityStats oldStats = e.followSide == 1 ? e.support : e.resistance
+                                    polExcursion(oldStats, e.followPeak, true)
+                                e.followSide := e.approach
+                                e.followAnchor := e.anchor
+                                e.followAtr := a
+                                e.followPeak := departure / a
+                                e.followStart := bar_index
+                                e.followEpoch := epoch
+                            e.resolved := true
+            else if not rollover and stableSide and openSide == -side and levelSide(close, p) == -side
+                PolarityStats st = side == 1 ? e.support : e.resistance
+                polGap(st)
+    e.priorLevel := p
+    e.epoch := epoch
+    e.unknown
+
+int levelFibEpoch = time(safeObstacleTf)
+
+const int OBS_FIB = 1
+const int OBS_DEV = 2
+
+type ObstacleLevel
+    float price
+    string name
+    int kind
+    int levelKey
+
+addObstacle(array<ObstacleLevel> levels, float p, int id, int kind) =>
+    if not na(p)
+        array.push(levels, ObstacleLevel.new(p, levelName(id), kind, id))
+    array.size(levels)
+
+makeObstacleLevels() =>
+    array<ObstacleLevel> levels = array.new<ObstacleLevel>()
+    for id = 0 to 27
+        bool enabled = id <= 20 ? useFibObstacles : useDeviationObstacles
+        if enabled
+            addObstacle(levels, levelPrice(id), id, id <= 20 ? OBS_FIB : OBS_DEV)
+    levels
+
+if barstate.isconfirmed and levelPolarityEnabled
+    for i = 0 to 27
+        // Track the mathematical families independently of rendering and path selection.
+        LevelEvidence e = array.get(levelMemory, i)
+        updateLevelEvidence(e, levelPrice(i), i <= 20 ? levelFibEpoch : 0, priorAtr, i >= 21, i <= 20 and obstacleDaily)
+
+
+// Independent display anchor. No intraday selection churn by default.
+var float stableAnchor = na
+var float stableAtr = na
+float currentAtr = math.max(nz(atr14, syminfo.mintick), syminfo.mintick)
+if barstate.isconfirmed
+    if na(stableAnchor) or math.abs(close - stableAnchor) >= 0.25 * nz(stableAtr, currentAtr)
+        stableAnchor := close
+        stableAtr := currentAtr
+float anchor = stabilizeSelection ? nz(stableAnchor, close) : close
+float selectionAtr = stabilizeSelection ? nz(stableAtr, currentAtr) : currentAtr
+
+// Relevance is a bounded display heuristic, not a prediction or a filter.
+// Missing evidence is neutral. Origin type is never used as a side quota.
+quality(Zone z, float p) =>
+    float q = 0.5
+    q += z.scales == 2 ? 0.12 : 0.0
+    q += z.transition ? 0.05 : 0.0
+    q += not na(z.absorption) ? 0.08 * clip01(z.absorption / 100.0) : 0.0
+    if polarityRanking
+        int expectedRole = sideOf(z, p)
+        float evidence = polForRole(z, expectedRole)
+        // Missing or stale evidence is neutral. Proximity remains dominant.
+        q += 0.25 * nz(evidence, 50.0) / 100.0
+    else
+        q += z.reactionSamples > 0 ? 0.20 * clip01(z.reactionMean / 2.0) : 0.0
+        q += z.rejections >= 2 ? 0.05 : 0.0
+    q += not na(z.lastTouchBar) ? 0.05 * math.max(0.0, 1.0 - (bar_index - z.lastTouchBar) / 63.0) : 0.0
+    clip01(q)
+
+major(Zone z) =>
+    bool demonstrated = false
+    if polarityRanking
+        int role = sideOf(z, anchor)
+        if role != 0
+            PolarityStats st = polSide(z, role)
+            demonstrated := polQualified(st) and polScore(st) >= 60.0
+    else
+        demonstrated := z.rejections >= 2 and z.reactionSamples >= 2 and z.reactionMean >= 0.75
+    z.scales == 2 or demonstrated
+
+rankCost(Zone z, float p, float a) =>
+    float distance = math.max(0.0, math.max(z.lo - p, p - z.hi)) / a
+    distance - 0.30 * quality(z, p) - 0.000000001 * (z.id % 100000)
+
+// Price captions stay at their real prices, without lane or vertical offsets.
+
+// Display group uses a common overlapping core. No chain merging of adjacent
+// zones. Exact representative geometry is preserved independently for each type.
+type DisplayGroup
+    float coreLo
+    float coreHi
+    Zone accRep = na
+    Zone distRep = na
+    int accCount = 0
+    int distCount = 0
+    float accCost = na
+    float distCost = na
+    float cost = na
+    float center = na
+
+canGroup(DisplayGroup g, Zone z) =>
+    float overlap = math.min(g.coreHi, z.hi) - math.max(g.coreLo, z.lo)
+    float narrow = math.min(g.coreHi - g.coreLo, z.hi - z.lo)
+    overlap >= 0 and (narrow <= syminfo.mintick or overlap >= 0.60 * narrow)
+
+addMember(DisplayGroup g, Zone z, float cost) =>
+    g.coreLo := math.max(g.coreLo, z.lo)
+    g.coreHi := math.min(g.coreHi, z.hi)
+    if z.kind == ACC
+        g.accCount += 1
+        if na(g.accCost) or cost < g.accCost
+            g.accCost := cost
+            g.accRep := z
+    else
+        g.distCount += 1
+        if na(g.distCost) or cost < g.distCost
+            g.distCost := cost
+            g.distRep := z
+    if na(g.cost) or cost < g.cost
+        g.cost := cost
+        g.center := (z.lo + z.hi) * 0.5
+
+visibleKind(Zone z) =>
+    z.kind == ACC ? showAcc : showDist
+
+priceKey(float price) =>
+    int(math.round(math.round_to_mintick(price) / syminfo.mintick))
+
+// Reuse existing drawing IDs on the last bar, and delete surplus objects.
+// The two cursors are renderer-only state (line, label).
+var array<int> renderCursor = array.from(0, 0)
+
+queueReferenceLine(array<line> lines, int left, int right, float price, string coordinateMode, string stroke, color ink, int width) =>
+    int i = array.get(renderCursor, 0)
+    if i < 500
+        if i < array.size(lines)
+            line ln = array.get(lines, i)
+            line.set_xloc(ln, left, right, coordinateMode)
+            line.set_y1(ln, price)
+            line.set_y2(ln, price)
+            line.set_style(ln, stroke)
+            line.set_color(ln, ink)
+            line.set_width(ln, width)
+        else
+            array.push(lines, line.new(left, price, right, price, xloc = coordinateMode, style = stroke, color = ink, width = width))
+        array.set(renderCursor, 0, i + 1)
+    array.get(renderCursor, 0)
+
+const color GOLD4 = #FFBF38
+const color AMBER4 = #FF963D
+const color UP4 = #27C8AB
+const color DOWN4 = #FF6579
+const color MUTE4 = #939FB2
+
+px4(float p) =>
+    str.tostring(p, format.mintick)
+
+eq4(float a, float b) =>
+    not na(a) and not na(b) and priceKey(a) == priceKey(b)
+
+
+rank5(PolarityStats st, bool structural, bool weak) =>
+    float n = polEffectiveN(st)
+    float score = nz(polScore(st), 50)
+    n >= 5 ? score + (structural ? 4 : 0) + math.min(4.0, n * 0.4) - (weak ? 8 : 0) : na
+
+// One physical tick per analytical obstacle. Keep all evidence histories
+// and names in the display registry. A shared tick never gains a vote bonus.
+familyRank59(ObstacleLevel lv, int d) =>
+    LevelEvidence e = array.get(levelMemory, lv.levelKey)
+    rank5(d == 1 ? e.resistance : e.support, false, false)
+
+physical59(array<ObstacleLevel> raw, int d) =>
+    array<ObstacleLevel> uniqueLevels = array.new<ObstacleLevel>()
+    map<int, int> slotByTick = map.new<int, int>()
+    for item in raw
+        int key = priceKey(item.price)
+        int slot = map.get(slotByTick, key)
+        if na(slot)
+            map.put(slotByTick, key, array.size(uniqueLevels))
+            array.push(uniqueLevels, item)
+        else if d != 0
+            ObstacleLevel kept = array.get(uniqueLevels, slot)
+            float challenger = familyRank59(item, d)
+            if not na(challenger) and challenger > nz(familyRank59(kept, d), -1.0)
+                array.set(uniqueLevels, slot, item)
+    uniqueLevels
+
+// Build once, after evidence updates. M15 reads only prices, not ranks.
+array<ObstacleLevel> raw59 = na
+array<ObstacleLevel> levels59 = na
+if barstate.islast
+    raw59 := makeObstacleLevels()
+    levels59 := physical59(raw59, path.state == PATH_ACTIVE ? path.dir : 0)
+
+// Both M15 indexes refer to the same previous close. A real-time feed can
+// include the developing bar or only completed bars. Never use unfinished OHLC.
+context41(array<Occupied> pool, array<ObstacleLevel> levels, int trend, float atr, Feed52 q) =>
+    string state = q.state
+    string meaning = q.note
+    float prev = na
+    float h1 = na
+    float h2 = na
+    float l1 = na
+    float l2 = na
+    float c2 = na
+    float watch = na
+    int side = 0
+    int age = 0
+    float buffer = math.max(syminfo.mintick, navClearanceAtr * atr)
+    int bias = 0
+    int move5 = 0
+    // Older runs cannot change the local context of the latest segment.
+    if replay5 and q.ready
+        for i = q.left to q.left + q.tail - 1
+            float o = array.get(os, i)
+            float h = array.get(hs, i)
+            float l = array.get(ls, i)
+            float c = array.get(cs, i)
+            float hi = math.max(h, h1, h2)
+            float lo = math.min(l, l1, l2)
+            int gap = gapIndex(pool, c)
+            bool tight = not na(hi) and hi - lo <= 0.20 * atr and gap >= 1 and gapIndex(pool, hi) == gap and gapIndex(pool, lo) == gap
+            float crossed = na
+            bool rejected = false
+            int rejectSide = 0
+            int direction = c > prev ? 1 : -1
+            // Sorted prior structural ticks remain separate from the Fib/Dev registry.
+            int first42 = 0
+            int limit42 = array.size(structural42)
+            while first42 < limit42
+                int m = int(math.floor((first42 + limit42) * 0.5))
+                if array.get(structural42, m) < l
+                    first42 := m + 1
+                else
+                    limit42 := m
+            int last42 = first42
+            while last42 < array.size(structural42) and array.get(structural42, last42) <= h
+                last42 += 1
+            int start42 = first42 - last42
+            for k = start42 to math.max(start42, array.size(levels) - 1)
+                float p = na
+                if k < 0
+                    p := array.get(structural42, last42 + k)
+                else if k < array.size(levels)
+                    ObstacleLevel lv = array.get(levels, k)
+                    p := lv.price
+                if not na(p)
+                    if k >= 0 and p >= lo and p <= hi
+                        tight := false
+                    if not na(prev) and l <= p and h >= p
+                        if direction * (prev - p) <= 0 and direction * (o - p) <= 0 and direction * (c - p) > buffer
+                            if na(crossed) or direction * (p - crossed) > 0
+                                crossed := p
+                        else if (prev - p) * (c - p) > 0 and (o - p) * (c - p) >= 0 and math.abs(c - p) > buffer
+                            rejected := true
+                            int sign5 = c > p ? 1 : -1
+                            rejectSide := rejectSide == 0 or rejectSide == sign5 ? sign5 : 2
+            age += 1
+            if age > m15RetestWindow or side * (c - watch) < -buffer or side * (o - watch) < -buffer
+                watch := na
+            bool retest = not na(watch) and l <= watch and h >= watch and side * (c - watch) >= 0
+            state := "NEUTRAL"
+            meaning := "No distinct move"
+            if not na(crossed)
+                watch := crossed
+                side := direction
+                age := 0
+                state := "BREAKOUT"
+                meaning := (side == 1 ? "Above " : "Below ") + px4(watch)
+            else if retest
+                state := "RETEST"
+                meaning := "Back at " + px4(watch)
+            else if tight
+                state := "COMPRESSION"
+                meaning := "3 tight bars"
+            else if rejected
+                state := "REJECTION"
+                meaning := "Touch and retreat"
+            else if h - l >= 0.25 * atr
+                state := "EXPANSION"
+                meaning := "Wide M15 bar"
+            move5 := not na(h2) and math.abs(c - c2) > buffer ? (c > c2 ? 1 : -1) : 0
+            bias := state == "BREAKOUT" or state == "RETEST" ? side : rejected ? (rejectSide == 2 ? 0 : rejectSide) : state == "EXPANSION" ? (c > o ? 1 : c < o ? -1 : 0) : state == "COMPRESSION" ? 0 : move5
+            if state == "NEUTRAL" and trend != 0 and not na(h2)
+                if trend * (c - c2) < -buffer
+                    state := "PULLBACK"
+                    meaning := "Against D1"
+                else if trend * (prev - c2) < 0 and trend * (c - prev) > buffer
+                    state := "RECOVERY"
+                    meaning := "Back with D1"
+                    bias := trend
+            if state == "NEUTRAL" and bias != 0
+                state := "DRIFT"
+                meaning := "Directional move over three bars"
+            h2 := h1
+            l2 := l1
+            h1 := h
+            l1 := l
+            c2 := prev
+            prev := c
+    [state, meaning, replay5 and q.ready ? bias : int(na)]
+
+string intraday41 = "OFF"
+string intradayHelp41 = "Disabled"
+int bias5 = na
+if replay5
+    [st41, desc41, dir5] = context41(priorMap41, levels59, priorDirection41, navAtr, feed52)
+    bias5 := dir5
+    intraday41 := st41
+    intradayHelp41 := desc41
+
+family5(StructuralPath p) =>
+    p.family == PATH_NATIVE ? "Native rejection" : p.family == PATH_BREAKOUT ? "Breakout" : "Role reversal"
+
+result5(int state) =>
+    switch state
+        PATH_BOTH => "REACHED + INVALIDATED"
+        PATH_GAPPED => "TARGET GAP"
+        PATH_TARGET => "REACHED"
+        PATH_REPLACED => "REPLACED"
+        PATH_REJECT43 => "EXTENSION ENDED"
+        PATH_AMBIGUOUS => "AMBIGUOUS"
+        PATH_INVALID => "INVALIDATED"
+        => "—"
+
+eligible5(Zone z) =>
+    z.life != SLEEP5
+
+type View41
+    int dir = 0
+    float key = na
+    float obstacle = na
+    float goal = na
+    float upper = na
+    float lower = na
+    float at = na
+    string d1 = "UNCONFIRMED"
+    string meaning = "No confirmed route"
+    string status = "NO SETUP"
+    string keyState = "REFERENCE"
+    string originName = ""
+    string goalName = ""
+    float majorPrice = na
+    Zone majorZone = na
+    float majorRank = na
+    bool pending = false
+
+zoneName42(Zone z) =>
+    z.kind == ACC ? "ACC" : "DIST"
+
+zoneHit42(Zone z, float p) =>
+    eq4(z.lo, p) or eq4(z.hi, p) or (eq4(math.avg(z.lo, z.hi), p))
+
+panelZone44(float p) =>
+    Zone matched = na
+    if not na(p)
+        for z in byLow
+            if z.lo > p + syminfo.mintick
+                break
+            if eligible5(z) and zoneHit42(z, p) and (na(matched) or z.id > matched.id)
+                matched := z
+    matched
+
+include41(View41 v, float p) =>
+    if not na(p)
+        if eq4(p, close)
+            v.at := p
+        else if p > close and (na(v.upper) or p < v.upper)
+            v.upper := p
+        else if p < close and (na(v.lower) or p > v.lower)
+            v.lower := p
+    v.dir
+
+nearest41(View41 v) =>
+    not na(v.at) ? v.at : na(v.lower) or (not na(v.upper) and v.upper - close < close - v.lower) ? v.upper : v.lower
+
+major5(View41 v, array<ObstacleLevel> levels, int d) =>
+    if not na(v.obstacle)
+        // One candidate per structural zone, nearest eligible projection.
+        for z in byLow
+            if z.lo > math.max(close, v.goal)
+                break
+            if not eligible5(z) or z.hi < math.min(close, v.goal)
+                continue
+            float rank = rank5(polSide(z, -d), true, z.life == WEAK5)
+            if na(rank) or rank < 60
+                continue
+            for j = 0 to (z.lo == z.hi ? 0 : 2)
+                float point = j == 1 ? mid43(z) : (j == 0) == (d == 1) ? z.lo : z.hi
+                if d * (point - close) > 0 and d * (v.goal - point) > 0 and not eq4(point, v.key)
+                    if na(v.majorRank) or rank > v.majorRank or (rank == v.majorRank and d * (point - v.majorPrice) < 0)
+                        v.majorRank := rank
+                        v.majorPrice := point
+                        v.majorZone := z
+                    break
+        for lv in levels
+            if d * (lv.price - close) > 0 and d * (v.goal - lv.price) > 0 and not eq4(lv.price, v.key) and lv.levelKey >= 0
+                float rank = familyRank59(lv, d)
+                if rank >= 60 and na(panelZone44(lv.price)) and (na(v.majorRank) or rank > v.majorRank or (rank == v.majorRank and d * (lv.price - v.majorPrice) < 0))
+                    v.majorRank := rank
+                    v.majorPrice := lv.price
+                    v.majorZone := na
+    v.majorPrice
+
+// Geometry uses actual occupied edges and every enabled mathematical reference.
+// D1 never reads M15 state. A live breach is provisional until the daily close.
+view41(array<ObstacleLevel> levels) =>
+    View41 v = View41.new()
+    for z in byLow
+        if not eligible5(z)
+            continue
+        include41(v, z.lo)
+        if z.hi != z.lo
+            include41(v, z.hi)
+            include41(v, math.round_to_mintick(math.avg(z.lo, z.hi)))
+    for lv in levels
+        include41(v, lv.price)
+    bool active = path.state == PATH_ACTIVE
+    int terminal = active and not barstate.isconfirmed ? structuralOutcome(path) : path.endBar == bar_index ? path.state : 0
+    if active
+        int d = path.dir
+        v.dir := d
+        v.goal := target51
+        v.goalName := zoneName42(path.destination)
+        v.key := path.fromEdge
+        v.originName := eq4(v.key, d == 1 ? path.source.hi : path.source.lo) ? zoneName42(path.source) : ""
+        if stage51 > 0
+            v.key := price51(path, stage51 - 1)
+            v.originName := v.goalName
+        float first = d == 1 ? v.upper : v.lower
+        if not na(first) and d * (v.goal - first) > 0 and not eq4(first, v.goal) and not eq4(first, v.key)
+            v.obstacle := first
+        if eq4(first, v.key) and d * (close - v.key) < 0
+            for z in byLow
+                if not eligible5(z)
+                    continue
+                for j = 0 to (z.lo == z.hi ? 0 : 2)
+                    float candidate = j == 0 ? z.lo : j == 1 ? math.round_to_mintick(math.avg(z.lo, z.hi)) : z.hi
+                    if d * (candidate - v.key) > 0 and d * (v.goal - candidate) > 0 and (na(v.obstacle) or d * (v.obstacle - candidate) > 0)
+                        v.obstacle := candidate
+            for lv in levels
+                if d * (lv.price - v.key) > 0 and d * (v.goal - lv.price) > 0 and (na(v.obstacle) or d * (v.obstacle - lv.price) > 0)
+                    v.obstacle := lv.price
+        bool fresh = path.startBar == bar_index
+        bool risk = d * (close - path.invalidation) <= 0.10 * path.startAtr or (not fresh and (d == 1 ? low <= path.invalidation : high >= path.invalidation))
+        bool retest = not fresh and (d == 1 ? low <= path.fromEdge : high >= path.fromEdge)
+        // Keep the confirmed origin separate from the nearest live reference.
+        if stage51 == 0 and not retest and not risk
+            for lv in levels
+                if d * (v.goal - lv.price) > 0 and d * (close - lv.price) >= 0 and d * (lv.price - v.key) > 0
+                    v.key := lv.price
+                    v.originName := ""
+        bool pull = not fresh and d * (close - close[1]) < -navClearanceAtr * navAtr
+        bool nearGoal = math.abs(v.goal - close) <= 0.25 * navAtr
+        v.d1 := fresh ? (path.family == PATH_BREAKOUT ? "BREAKOUT" : "REVERSAL") : retest ? "RETEST" : pull ? "PULLBACK" : "CONTINUATION"
+        v.meaning := fresh ? (path.family == PATH_BREAKOUT ? "Zone crossed" : "Zone rejection") : retest ? "Origin revisited" : pull ? "Countermove" : "Route intact"
+        v.status := risk ? "AT RISK" : retest ? "RETEST" : nearGoal ? "NEAR TARGET" : pull ? "PULLBACK" : "ACTIVE"
+        v.keyState := not eq4(v.key, path.fromEdge) ? (low <= v.key and high >= v.key ? "TESTING" : "REFERENCE") : fresh ? "CONFIRMED" : d * (close - v.key) < 0 ? (barstate.isconfirmed ? "BROKEN" : "TESTING") : retest ? (barstate.isconfirmed and d * (close - v.key) > navClearanceAtr * navAtr ? (path.family == PATH_BREAKOUT ? "FLIPPED" : "CONFIRMED") : "RETESTING") : "REFERENCE"
+        bool opposed = not na(bias5) and bias5 == -d
+        if not risk and (path.weakDays >= 2 or (path.weakDays >= 1 and (opposed or main5.rival.state == PATH_DEVELOPING)))
+            v.status := "WEAKENING"
+        if path.stress58 == 2 and v.status == "ACTIVE"
+            v.status := "WEAKENING"
+        bool touched = not fresh and not barstate.isconfirmed and ((preview51 and flow51.passed) or d * ((d == 1 ? high : low) - v.goal) >= 0)
+        bool gap = terminal == PATH_GAPPED or (enabled51 and not barstate.isconfirmed and flow51.gap)
+        bool rejected = enabled51 and not barstate.isconfirmed and flow51.rejected
+        if stage51 > 0
+            v.keyState := preview51 ? (flow51.watch ? "TESTING" : "M15 ACCEPTED") : "CONFIRMED"
+            bool retreat = d * (close - path.initial43) < 0
+            v.status := preview51 ? (flow51.watch ? "TESTING" : "EXTENDING") : retreat ? "AT RISK" : path.stagesBar43 == bar_index ? "CONFIRMED" : "EXTENSION"
+            if path.stagesBar43 == bar_index
+                v.d1 := "CONTINUATION"
+                v.meaning := "Next depth active"
+        if touched or gap
+            v.pending := true
+            v.obstacle := na
+            v.status := gap ? "GAP / WAIT D1" : uncertain52 ? "WAIT D1" : rejected ? "REJECTED" : "TOUCH / WAIT D1"
+        if (risk or (path.stress58 == 3 and not v.pending)) and not gap
+            v.status := "AT RISK"
+        if enabled51 and not barstate.isconfirmed and flow51.partial and preview51 and not risk and path.stress58 < 3 and not gap and not touched
+            v.status := "FROZEN"
+        if not v.pending
+            major5(v, levels, d)
+    else
+        float nearest = nearest41(v)
+        if terminal != 0
+            v.status := result5(terminal)
+            v.d1 := "CLOSED"
+            v.meaning := "Route ended"
+        else
+            if not na(v.upper) and not na(v.lower) and v.upper - v.lower <= navAtr and high <= high[1] and low >= low[1]
+                v.d1 := "RANGE"
+                v.meaning := "Inside prior day"
+            v.status := not na(v.at) ? "AT LEVEL" : math.abs(nearest - close) <= 0.10 * navAtr ? "NEAR LEVEL" : "NO SETUP"
+    v
+
+addName41(string names, string term) =>
+    term == "" or str.contains(" + " + names + " + ", " + " + term + " + ") ? names : names + (names == "" ? "" : " + ") + term
+
+// One structural identity wins an exact tie in the panel. Complementary
+// names remain independent on the chart, including at a structural price.
+structName42(float p, string seed) =>
+    string result = seed
+    if seed == ""
+        Zone z = panelZone44(p)
+        if not na(z)
+            result := zoneName42(z)
+    result
+
+// Positive side means support. A neutral exact touch has no assumed role.
+roleHint58(PolarityStats st) =>
+    float score = polScore(st)
+    na(score) ? "" : polEffectiveN(st) < 5 ? "\nLimited history" : score >= 65 ? "\nStrong rejection history" : score <= 35 ? "\nWeak rejection history" : "\nMixed reactions"
+
+role44(PolarityStats sup, PolarityStats res, int side) =>
+    string mark = side > 0 ? polLabelValue(sup) : side < 0 ? polLabelValue(res) : "—"
+    mark == "—" ? "" : (side > 0 ? "S" : "R") + mark
+
+depthTitle43(StructuralPath p) =>
+    stage51 == 0 ? "Near edge" : stage51 == 1 ? "Midpoint" : "Far edge"
+
+depthTip43(StructuralPath p) =>
+    string note = preview51 ? "M15 · D1 " + px4(p.finalPrice) : "D1"
+    note + " · " + depthTitle43(p) + " · " + str.tostring(p.n43) + " prior visits"
+
+var table panel41 = table.new(panelAnchor, 2, hourOn53 ? 12 : 11, frame_color = #34435A, frame_width = 1)
+// Reserve a small gutter on every line, including the widest in auto-sized cells.
+pad54(string value) =>
+    "  " + str.replace_all(value, "\n", "\n  ")
+
+cell41(int i, string field, string value, color ink, string tip) =>
+    color bg = i == 0 ? #233149 : i % 2 == 1 ? #101926 : #172233
+    table.cell(panel41, 0, i, field, bgcolor = bg, text_size = panelSize, text_color = #C1CEE2, text_halign = text.align_left, tooltip = tip)
+    table.cell(panel41, 1, i, pad54(value), bgcolor = bg, text_size = panelSize, text_color = ink, text_halign = text.align_right, tooltip = tip)
+
+// Resolve name and evidence together. Never pool unrelated level histories.
+refCell44(int row, string field, float p, array<ObstacleLevel> levels, Zone pinned, int side, color ink, string tip, string extra) =>
+    string name = ""
+    string score = ""
+    string detail = ""
+    if not na(p)
+        Zone z = na(pinned) ? panelZone44(p) : pinned
+        if not na(z)
+            name := zoneName42(z)
+            score := role44(z.support, z.resistance, side)
+            detail := "\n" + name + " zone · " + polRoleLabel(z.support, z.resistance, "Both") + " · " + lifeName5(z) + (side == 0 ? "" : "\n" + evidence5(polSide(z, side)) + roleHint58(polSide(z, side)))
+        else
+            int hits = 0
+            for lv in levels
+                if eq4(p, lv.price)
+                    name := addName41(name, lv.name)
+                    hits += 1
+                    if levelPolarityEnabled and lv.levelKey >= 0 and lv.levelKey < array.size(levelMemory)
+                        LevelEvidence e = array.get(levelMemory, lv.levelKey)
+                        score := role44(e.support, e.resistance, side)
+                        detail += "\n" + lv.name + " · " + polRoleLabel(e.support, e.resistance, "Both") + " · family" + (side == 0 ? "" : "\n" + evidence5(side == 1 ? e.support : e.resistance) + roleHint58(side == 1 ? e.support : e.resistance))
+                    else
+                        detail += "\n" + lv.name + " · N/A"
+            if hits > 1
+                score := ""
+                detail := "\nShared price · separate scores" + detail
+        if side == 0
+            detail := "\nAt price · no assigned role" + detail
+    string value = na(p) ? "—" : (name == "" ? "Level" : name) + " - " + px4(p)
+    if showScores43 and score != ""
+        value += " · " + score
+    cell41(row, field, value + extra, ink, tip + detail + (detail == "" ? "" : "\nS/R out of 100 · ~ provisional (effective sample below 5) · — untested"))
+
+panelView41(View41 v, array<ObstacleLevel> levels) =>
+    bool live = v.dir != 0
+    bool ended = not live and not na(path.endBar) and path.endBar == bar_index
+    bool replaced = live and path.replacedIn and path.startBar == bar_index
+    color hue = live ? (v.dir == 1 ? UP4 : DOWN4) : #BAC6DB
+    float nearest = nearest41(v)
+    float delta = math.abs((live ? v.goal : nearest) - close)
+    string dist = na(delta) ? "—" : px4(delta) + " pts" + (close == 0 ? "" : " · " + str.tostring(100.0 * delta / math.abs(close), "0.00") + "%")
+    string info = live ? family5(path) + " · " + str.tostring(bar_index - path.startBar) + "D\nOrigin " + px4(path.fromEdge) : "No active destination"
+    if live and v.status == "AT RISK"
+        bool wick60 = path.startBar != bar_index and (v.dir == 1 ? low <= path.invalidation : high >= path.invalidation)
+        info += wick60 ? "\nInvalidation touched" : v.dir * (close - path.invalidation) <= 0.10 * path.startAtr ? "\nNear invalidation" : path.stress58 == 3 ? "\nCheck D1 close" : "\nBack beyond first target"
+    if live and path.stress58 > 0
+        info += path.stress58 == 3 ? "\nD1 pressure" : path.stress58 == 2 ? "\nD1 weakening" : "\nD1 correction"
+    if live and main5.rival.state == PATH_DEVELOPING
+        info += "\nOpposite D1 under review"
+    if replaced
+        info += "\nReplaced target " + px4(main5.formerTarget) + " · threshold " + px4(main5.formerStop)
+    if preview51
+        info += "\nD1 target " + px4(path.finalPrice) + " · M15 provisional"
+    string relation = na(bias5) ? "" : not live or bias5 == 0 ? "Neutral bias" : v.dir == bias5 ? "Aligned" : "Opposed"
+    string localState = live and priorDirection41 != v.dir and (intraday41 == "PULLBACK" or intraday41 == "RECOVERY") ? "DRIFT" : intraday41
+    string localMeaning = localState != intraday41 ? "D1 direction changed" : intradayHelp41
+    if enabled51 and not barstate.isconfirmed and feed52.ready
+        if flow51.gap
+            localState := "GAP"
+            localMeaning := "Wait for D1"
+        else if uncertain52
+            localState := "WAIT D1"
+            localMeaning := "Depth already crossed"
+        else if flow51.rejected
+            localState := "REJECTED"
+            localMeaning := "Step withdrawn"
+        else if preview51 and hourOn53 and not v.pending and (not na(flow51.holdUntil) or intraday41 == "PULLBACK")
+            localState := "PULLBACK"
+            localMeaning := not na(flow51.holdUntil) ? "H1 hold" : "Against D1"
+        else if preview51
+            localState := flow51.passed or v.pending ? "TOUCH" : flow51.watch ? "TESTING" : "EXTENDING"
+            localMeaning := flow51.passed or v.pending ? "Already reached" : flow51.watch ? "Watch accepted level" : flow51.lastKind == 2 ? "Impulse" : flow51.lastKind == 3 ? "Retest" : "2 closes"
+    string localText = localState + (na(bias5) or bias5 == 0 ? "" : bias5 > 0 ? " ↑" : " ↓")
+    string help = localMeaning + (live and relation != "" ? "\nM15 bias vs D1 · " + relation : "")
+    if useM15
+        Feed52 q = feed52
+        string stamp = na(q.last) ? "—" : str.format_time(q.last, "HH:mm", syminfo.timezone)
+        int rawStart = q.received > 0 ? array.first(ts) : na
+        string first = na(rawStart) ? "—" : str.format_time(rawStart, "HH:mm", syminfo.timezone)
+        help += "\nReceived " + str.tostring(q.received) + " · accepted " + str.tostring(q.accepted) + " · rejected " + str.tostring(q.rejected)
+        help += "\nPending " + str.tostring(q.received - q.accepted - q.rejected) + " · gaps " + str.tostring(q.gaps) + " · slots ~" + str.tostring(q.missing) + " · run " + str.tostring(q.tail)
+        help += "\nD1 " + str.format_time(time, "HH:mm", syminfo.timezone) + " · first raw " + first + " · last close " + stamp
+        help += "\n" + syminfo.timezone + (q.cause == "" ? "" : " · " + q.cause)
+    cell41(0, "DLM", "D1", color.white, info)
+    cell41(1, "Scenario", live ? (v.dir == 1 ? "BULLISH" : "BEARISH") : "NEUTRAL", hue, info)
+    cell41(2, "D1", v.d1 + (verbose41 ? "\n" + v.meaning : ""), color.white, v.meaning)
+    int pad = hourOn53 ? 1 : 0
+    if hourOn53
+        Feed52 hf = hours53.feed
+        bool tracking = preview51 and not flow51.gap and not v.pending and feed52.ready
+        int vote = tracking and hf.ready ? flow51.hourly : 0
+        bool lost = flow51.lostHour and flow51.rejected and feed52.ready
+        string stateH = not hf.ready ? hf.state : lost ? "REJECTED" : not tracking ? "STANDBY" : vote == 1 ? "ACCEPTED" : vote == -1 ? "REJECTED" : vote == 2 ? "TESTING" : "WAITING"
+        string noteH = not hf.ready ? hf.note : lost ? "Step withdrawn" : not tracking ? "No live extension" : vote == 1 ? (na(flow51.holdUntil) ? "Level held" : "Withdrawal held") : vote == -1 ? "Level lost" : vote == 2 ? "Near level" : "Await full H1"
+        string tipH = noteH + "\nH1 closed " + str.tostring(hf.accepted) + " / " + str.tostring(hf.received) + " · run " + str.tostring(hf.tail)
+        if not na(hf.last)
+            tipH += "\n" + str.format_time(hf.last, "HH:mm", syminfo.timezone) + " · " + syminfo.timezone
+        if tracking and not lost
+            tipH += "\nKey " + px4(v.key) + " · D1 decides"
+            if not na(flow51.holdUntil)
+                tipH += "\nHold limit " + str.format_time(flow51.holdUntil, "HH:mm", syminfo.timezone)
+        cell41(3, "H1", stateH + (verbose41 ? "\n" + noteH : ""), vote == 1 ? UP4 : vote == -1 or lost or not hf.ready ? AMBER4 : color.white, tipH)
+    string biasNote = live and relation != "" and localState != "NEUTRAL" ? relation : ""
+    string contextNote = verbose41 ? localMeaning : ""
+    if biasNote != ""
+        contextNote += (contextNote == "" ? "" : str.length(contextNote) > 10 ? "\n" : " · ") + biasNote
+    cell41(3 + pad, "M15", localText + (contextNote == "" ? "" : "\n" + contextNote), relation == "Opposed" or (useM15 and not feed52.ready) ? AMBER4 : color.white, help)
+    if live
+        refCell44(4 + pad, "Key Level", v.key, levels, stage51 > 0 ? path.destination : v.originName != "" ? path.source : na, v.dir, hue, "Moving reference · " + v.keyState + "\nOrigin " + px4(path.fromEdge), verbose41 ? "\n" + v.keyState : "")
+        bool same = eq4(v.majorPrice, v.obstacle)
+        string rankTip60 = "Major rank " + str.tostring(v.majorRank, "#.0") + " · 5+ effective tests\nAdjusted for evidence and zone quality"
+        refCell44(5 + pad, same ? "Next • Major" : "Obstacle", v.obstacle, levels, same ? v.majorZone : na, -v.dir, AMBER4, same ? rankTip60 : "Next level before target", "")
+        int shift = not same and not na(v.majorPrice) ? 1 : 0
+        if shift == 1
+            refCell44(6 + pad, "Major", v.majorPrice, levels, v.majorZone, -v.dir, AMBER4, rankTip60, "")
+        string goalField = uncertain52 ? "Crossed" : v.pending and preview51 and not flow51.gap ? "Touched" : "Target"
+        string goalNote = verbose41 ? "\n" + (preview51 ? "M15 · " : "") + depthTitle43(path) : ""
+        if preview51 and not verbose41
+            goalField += " M15"
+        refCell44(6 + pad + shift, goalField, v.goal, levels, path.destination, -v.dir, GOLD4, depthTip43(path), goalNote)
+        cell41(7 + pad + shift, "D1 Inval.", (v.dir == 1 ? "≤ " : "≥ ") + px4(invalidTick5(path)), DOWN4, "Only a D1 close invalidates the route. An M15 withdrawal cancels a preview step.")
+        cell41(8 + pad + shift, "Remaining", v.pending ? (v.status == "REJECTED" ? "HIT / WAIT D1" : "WAIT D1") : dist, color.white, "Distance to current target")
+        string statusText = replaced ? "REPLACED" : v.status == "EXTENDING" ? "PROVISIONAL" : v.status
+        cell41(9 + pad + shift, "Status", statusText, v.status == "ACTIVE" ? color.white : AMBER4, info)
+        if shift == 0
+            table.clear(panel41, 0, 10 + pad, 1, 10 + pad)
+    else if ended
+        cell41(4 + pad, "Last D1", path.dir == 1 ? "BULLISH" : "BEARISH", color.white, family5(path))
+        bool compositeOrigin = not eq4(path.fromEdge, path.dir == 1 ? path.source.hi : path.source.lo)
+        string originLabel = compositeOrigin ? "Cluster" : zoneName42(path.source)
+        string originTip = family5(path) + (compositeOrigin ? "\nSource " + zoneName42(path.source) + " · " + px4(path.source.lo) + " – " + px4(path.source.hi) : "")
+        cell41(5 + pad, "Origin", originLabel + " · " + px4(path.fromEdge), color.white, originTip)
+        cell41(6 + pad, "Target", zoneName42(path.destination) + " · " + px4(path.finalPrice), GOLD4, depthTip43(path))
+        cell41(7 + pad, "D1 Inval.", (path.dir == 1 ? "≤ " : "≥ ") + px4(invalidTick5(path)), DOWN4, "Closed route")
+        cell41(8 + pad, "Duration", str.tostring(path.endBar - path.startBar) + "D", color.white, "D1 sessions")
+        cell41(9 + pad, "Status", v.status, AMBER4, path.uncertain ? "Intraday order unknown" : "Confirmed D1 result")
+        table.clear(panel41, 0, 10 + pad, 1, 10 + pad)
+    else
+        refCell44(4 + pad, "Upper Level", v.upper, levels, na, -1, color.white, "Nearest level above", "")
+        refCell44(5 + pad, "Lower Level", v.lower, levels, na, 1, color.white, "Nearest level below", "")
+        int nearestSide = na(nearest) or eq4(nearest, close) ? 0 : nearest > close ? -1 : 1
+        refCell44(6 + pad, "Nearest", nearest, levels, na, nearestSide, AMBER4, "Closest reference", "")
+        cell41(7 + pad, "Distance", dist, color.white, "Distance to nearest level")
+        cell41(8 + pad, "Status", v.status, color.white, info)
+        table.clear(panel41, 0, 9 + pad, 1, 10 + pad)
+// A tick has one record. Several records may share a caption but never a price.
+type Ref41
+    float p
+    string names = ""
+    string tip = ""
+    color ink = #939FB2
+    bool curve = false
+    bool fibOnZone = false
+    bool visible = false
+    int priority = 0
+
+const color UPPER46 = #26A69A
+const color LOWER46 = #EF5350
+
+type Registry41
+    map<int, int> indexByTick
+    array<Ref41> rows
+    array<float> prices
+
+lookup41(Registry41 reg, float p) =>
+    int tick = priceKey(p)
+    int idx = map.get(reg.indexByTick, tick)
+    if na(idx)
+        idx := array.size(reg.rows)
+        map.put(reg.indexByTick, tick, idx)
+        array.push(reg.rows, Ref41.new(math.round_to_mintick(p)))
+        array.push(reg.prices, p)
+    array.get(reg.rows, idx)
+
+// This registry contains Fibonacci and deviations only.
+focus42(Registry41 reg, float p, int tier, string seed) =>
+    if not na(p) and structName42(p, seed) == ""
+        int idx = map.get(reg.indexByTick, priceKey(p))
+        if not na(idx)
+            Ref41 item = array.get(reg.rows, idx)
+            item.visible := true
+            item.priority := math.max(item.priority, tier)
+    array.size(reg.rows)
+
+var array<line> drawnLines = array.new<line>()
+var array<label> drawnLabels = array.new<label>()
+
+caption41(float p, string body, color ink, string tip) =>
+    int i = array.get(renderCursor, 1)
+    if i < 500
+        if i == array.size(drawnLabels)
+            array.push(drawnLabels, label.new(bar_index, p, "", style = label.style_label_left, color = color.new(color.black, 100), textalign = text.align_left, size = uiSize))
+        label lb = array.get(drawnLabels, i)
+        label.set_xy(lb, bar_index, p)
+        label.set_text(lb, str.repeat(" ", labelOffset) + body)
+        label.set_textcolor(lb, ink)
+        label.set_tooltip(lb, tip)
+        array.set(renderCursor, 1, i + 1)
+    array.get(renderCursor, 1)
+
+// Prioritize active complementary references, then the first encounter.
+// Use the last committed close for a stable, neutral tie-break across updates.
+drawGroup41(Registry41 reg, array<int> sorted41, int first, int last, View41 v, int shortLeft) =>
+    Ref41 chosen = array.get(reg.rows, array.get(sorted41, first))
+    bool enabled = false
+    bool multi = last > first
+    int tier = 0
+    string tip = ""
+    string textOut = ""
+    float base = barstate.isconfirmed ? close : nz(close[1], close)
+    for k = first to last
+        Ref41 item = array.get(reg.rows, array.get(sorted41, k))
+        bool earlier = v.dir == 0 ? math.abs(item.p - base) < math.abs(chosen.p - base) : v.dir * (item.p - chosen.p) < 0
+        if item.priority > chosen.priority or (item.priority == chosen.priority and earlier)
+            chosen := item
+        enabled := enabled or item.visible
+        multi := multi or str.contains(item.names, " + ")
+        tier := math.max(tier, item.priority)
+        string names = item.names
+        if not showPanel and multi and item.priority >= 2
+            names := (item.priority == 4 ? "TARGET · " : item.priority == 3 ? "OBSTACLE · " : "KEY · ") + names
+        textOut += (textOut == "" ? "" : " + ") + names + " · " + px4(item.p)
+        tip := item.tip
+    if enabled
+        bool focus = tier >= 2
+        // Chart hues identify the reference. Scenario hues belong to the dashboard.
+        color ink = multi ? MUTE4 : chosen.ink
+        // Preserve the actual pivot tick even when another price owns the caption.
+        if last > first
+            for k = first to last
+                Ref41 member = array.get(reg.rows, array.get(sorted41, k))
+                if member.fibOnZone and not eq4(member.p, chosen.p)
+                    queueReferenceLine(drawnLines, shortLeft, time, member.p, xloc.bar_time, line.style_dotted, MUTE4, 1)
+        if multi or not chosen.curve or chosen.fibOnZone
+            queueReferenceLine(drawnLines, shortLeft, time, chosen.p, xloc.bar_time, line.style_dotted, ink, focus ? 2 : 1)
+        if focus or not minimalView
+            string prefix = showPanel or multi ? "" : tier == 4 ? "TARGET · " : tier == 3 ? "OBSTACLE · " : tier == 2 ? "KEY · " : ""
+            if multi
+                tip := first == last ? "Same price" : "Nearby levels"
+            if focus
+                tip := (tier == 4 ? "Target" : tier == 3 ? "First obstacle" : "Key level") + " · " + px4(tier == 4 ? v.goal : tier == 3 ? v.obstacle : v.key) + (multi ? "\n" + tip : "")
+            caption41(chosen.p, prefix + textOut, ink, tip)
+    last
+
+// Visual grouping only. Use font size as a proxy, independent of price calculations.
+captionSpan54(string font, float atr, float tick) =>
+    float factor = font == size.tiny ? 0.08 : font == size.small ? 0.12 : font == size.large ? 0.22 : 0.18
+    int(math.floor(factor * nz(atr, 0.0) / tick + 1e-8))
+
+paint41(Registry41 reg, View41 v, int shortLeft) =>
+    // Partition ascending ticks by total span, never by consecutive gaps.
+    int spanTicks = captionSpan54(uiSize, navAtr, syminfo.mintick)
+    array<int> sorted41 = array.sort_indices(reg.prices, order.ascending)
+    int n = array.size(sorted41)
+    int i = 0
+    while i < n
+        int j = i
+        int startTick = priceKey(array.get(reg.prices, array.get(sorted41, i)))
+        while j + 1 < n and priceKey(array.get(reg.prices, array.get(sorted41, j + 1))) - startTick <= spanTicks
+            j += 1
+        drawGroup41(reg, sorted41, i, j, v, shortLeft)
+        i := j + 1
+    n
+
+int shortLeft41 = nz(time[8], nz(time[1], time - 1))
+
+// Independent, caption-free structural layer, painted first. A duplicate
+// of one kind at the same tick shares one stroke. Opposite kinds keep their inks.
+stroke42(map<int, bool> seen, Zone z, float p, bool middle, View41 v) =>
+    int key = priceKey(p) * 2 + (z.kind == ACC ? 0 : 1)
+    if not map.contains(seen, key)
+        map.put(seen, key, true)
+        color ink = z.kind == ACC ? accColor : distColor
+        int width = highlightMajor and major(z) ? math.max(majorBorderWidth, zoneBorderWidth) : zoneBorderWidth
+        bool target = eq4(p, v.goal) and v.goalName == zoneName42(z)
+        int weight = target ? 3 : eq4(p, v.key) or eq4(p, v.obstacle) ? 2 : middle ? 1 : width
+        queueReferenceLine(drawnLines, z.originTime, time, p, xloc.bar_time, middle ? line.style_dotted : zoneBorderStyle, ink, weight)
+    array.get(renderCursor, 0)
+
+drawZone42(map<int, bool> seen, Zone z, View41 v) =>
+    if display51 == "Average"
+        stroke42(seen, z, mid43(z), true, v)
+    else if display51 == "Wick"
+        stroke42(seen, z, z.kind == ACC ? z.lo : z.hi, false, v)
+    else
+        stroke42(seen, z, z.lo, false, v)
+    if display51 == "Full Range" and z.hi != z.lo
+        float mid = math.round_to_mintick(math.avg(z.lo, z.hi))
+        if mid != z.lo and mid != z.hi
+            stroke42(seen, z, mid, true, v)
+        stroke42(seen, z, z.hi, false, v)
+    array.get(renderCursor, 0)
+
+// Retain a selected D1 reference even when its zone was not a group representative.
+extra42(map<int, bool> seen, float p, View41 v) =>
+    Zone z = panelZone44(p)
+    if not na(z)
+        stroke42(seen, z, p, not eq4(z.lo, p) and not eq4(z.hi, p), v)
+    array.get(renderCursor, 0)
+
+// Live notifications sample the existing view. No feedback into route state.
+// Seed on startup. A new daily bar clears only intraday observations.
+notify60(View41 v) =>
+    varip int session60 = na
+    varip int lastDepth60 = 0
+    varip int step60 = 0
+    varip int announced60 = 0
+    varip bool priorRisk60 = false
+    varip int stamp60 = 0
+    varip bool riskSent60 = false
+    varip bool closed60 = false
+    varip float major60 = na
+    varip float key60 = na
+    varip float prior60 = na
+    varip bool majorSent60 = false
+    varip bool keySent60 = false
+    bool fresh60 = na(session60) or session60 != time
+    bool active60 = v.dir != 0
+    bool warn60 = v.status == "AT RISK"
+    bool all60 = events60 == "All"
+    string msg60 = ""
+    if fresh60
+        step60 := path.stage43
+        announced60 := path.stage43
+        stamp60 := 0
+        closed60 := false
+        majorSent60 := false
+        keySent60 := false
+        riskSent60 := false
+    if barstate.isconfirmed and not closed60
+        if active60 and path.startBar == bar_index
+            msg60 := path.replacedIn ? "D1 replaced" : "D1 confirmed"
+        else if active60 and path.stagesBar43 == bar_index
+            msg60 := "D1 extended"
+        else if not active60 and path.endBar == bar_index
+            msg60 := "D1 " + result5(path.state)
+        closed60 := true
+    if not barstate.isconfirmed and active60
+        if enabled51 and feed52.ready and not na(feed52.last) and feed52.last > stamp60
+            // A suppressed promotion must never generate a standalone withdrawal.
+            if events60 != "D1" and not na(session60) and not uncertain52 and not flow51.gap
+                if stage51 < announced60
+                    msg60 := "M15 withdrawn"
+                    announced60 := stage51
+                else if stage51 > step60 and stage51 > announced60 and not v.pending
+                    msg60 := "M15 provisional"
+                    announced60 := stage51
+            stamp60 := feed52.last
+            step60 := stage51
+        if all60 and not na(session60)
+            if warn60 and (fresh60 or not priorRisk60) and not riskSent60
+                riskSent60 := true
+                msg60 += (msg60 == "" ? "" : " | ") + "AT RISK"
+            if not fresh60 and not v.pending and stage51 == lastDepth60
+                if not majorSent60 and not na(major60) and v.dir * (major60 - prior60) > 0 and v.dir * (close - major60) >= 0
+                    msg60 += (msg60 == "" ? "" : " | ") + "Major crossed " + px4(major60)
+                    majorSent60 := true
+                if not keySent60 and not na(key60) and v.dir * (key60 - prior60) > 0 and v.dir * (close - key60) >= 0
+                    msg60 += (msg60 == "" ? "" : " | ") + "Key reclaimed " + px4(key60)
+                    keySent60 := true
+    if msg60 != ""
+        string side60 = active60 ? (v.dir == 1 ? " | UP " : " | DOWN ") + px4(v.goal) : " | D1 level " + px4(path.finalPrice)
+        alert("DLM " + syminfo.tickerid + " " + msg60 + side60 + " @ " + px4(close), alert.freq_all)
+    session60 := time
+    priorRisk60 := warn60
+    major60 := v.majorPrice
+    key60 := v.key
+    lastDepth60 := stage51
+    prior60 := close
+    closed60
+
+bool renderNow = barstate.islast
+var int displayAbove = 0
+var int displayBelow = 0
+if renderNow
+    array.set(renderCursor, 0, 0)
+    array.set(renderCursor, 1, 0)
+
+    array<DisplayGroup> groups = array.new<DisplayGroup>()
+    array<float> costs = array.new<float>()
+    bool clustering = clusterZones
+    // Reserve 100 line IDs for scenario and reference levels.
+    int perZone = display51 == "Full Range" ? 3 : 1
+    int budget = math.min(visibleLimit, int(math.floor(400.0 / (perZone * (clustering ? 2 : 1)))))
+    DisplayGroup currentGroup = na
+    for z in byLow
+        if eligible5(z) and visibleKind(z)
+            float cost = rankCost(z, anchor, selectionAtr)
+            if na(currentGroup) or not clustering or not canGroup(currentGroup, z)
+                currentGroup := DisplayGroup.new(z.lo, z.hi)
+                array.push(groups, currentGroup)
+            addMember(currentGroup, z, cost)
+    for g in groups
+        array.push(costs, g.cost)
+    array<int> ranked = array.size(costs) > 0 ? array.sort_indices(costs, order.ascending) : array.new<int>()
+    array<int> selected = array.new<int>()
+    array<int> overflow = array.new<int>()
+    int aboveLimit = int(math.ceil(budget * 0.5))
+    int belowLimit = budget - aboveLimit
+    displayAbove := 0
+    displayBelow := 0
+    // Allocate by price side, not A/D type. A group straddling the anchor uses
+    // its best representative midpoint. Spare quota is filled from the other side.
+    for idx in ranked
+        DisplayGroup g = array.get(groups, idx)
+        bool above = g.center >= anchor
+        bool room = above ? displayAbove < aboveLimit : displayBelow < belowLimit
+        if room and array.size(selected) < budget
+            array.push(selected, idx)
+            displayAbove += above ? 1 : 0
+            displayBelow += above ? 0 : 1
+        else
+            array.push(overflow, idx)
+    for idx in overflow
+        if array.size(selected) >= budget
+            break
+        DisplayGroup g = array.get(groups, idx)
+        array.push(selected, idx)
+        displayAbove += g.center >= anchor ? 1 : 0
+        displayBelow += g.center < anchor ? 1 : 0
+    Registry41 registry = Registry41.new(map.new<int, int>(), array.new<Ref41>(), array.new<float>())
+    array<ObstacleLevel> refs41 = raw59
+    View41 view = view41(levels59)
+    if barstate.isrealtime and events60 != "Off"
+        notify60(view)
+    // Queue structural IDs first so dotted references remain above them on reuse.
+    map<int, bool> seen42 = map.new<int, bool>()
+    if showActive51 and view.dir != 0
+        stroke42(seen42, path.destination, view.goal, stage51 == 1, view)
+        if stage51 > 0
+            stroke42(seen42, path.destination, view.key, stage51 == 2, view)
+        else if eq4(view.key, path.fromEdge) and view.originName != ""
+            stroke42(seen42, path.source, view.key, false, view)
+        else
+            extra42(seen42, view.key, view)
+        extra42(seen42, view.obstacle, view)
+        if not na(view.majorZone)
+            Zone mz = view.majorZone
+            stroke42(seen42, mz, view.majorPrice, not eq4(mz.lo, view.majorPrice) and not eq4(mz.hi, view.majorPrice), view)
+
+    for idx in selected
+        DisplayGroup g = array.get(groups, idx)
+        if not na(g.accRep)
+            drawZone42(seen42, g.accRep, view)
+        if not na(g.distRep)
+            drawZone42(seen42, g.distRep, view)
+
+    // Keep every Fib candidate available for confluence, even outside the
+    // standalone display budget. Distant isolated pivots stay hidden.
+    for lv in refs41
+        bool dev = lv.kind == OBS_DEV
+        if not dev or showDeviationBands
+            Ref41 item = lookup41(registry, lv.price)
+            item.names := addName41(item.names, lv.name)
+            item.curve := item.curve or dev
+            if lv.kind == OBS_FIB
+                int zoneKey = priceKey(lv.price) * 2
+                item.fibOnZone := map.contains(seen42, zoneKey) or map.contains(seen42, zoneKey + 1)
+            item.visible := item.visible or dev or math.abs(lv.price - close) <= nearbyAtr * navAtr
+            item.tip := item.tip == "" ? levelTip43(lv.levelKey) : "Shared price"
+            item.ink := not dev ? MUTE4 : lv.levelKey == 21 ? color.gray : lv.levelKey <= 24 ? UPPER46 : LOWER46
+    if view.dir != 0
+        focus42(registry, view.key, 2, view.originName)
+        focus42(registry, view.obstacle, 3, "")
+        if not na(view.majorPrice) and na(view.majorZone)
+            focus42(registry, view.majorPrice, 1, "")
+        focus42(registry, view.goal, 4, view.goalName)
+    else
+        focus42(registry, view.upper, 1, "")
+        focus42(registry, view.lower, 1, "")
+        focus42(registry, view.at, 1, "")
+    if showPanel
+        panelView41(view, refs41)
+    paint41(registry, view, shortLeft41)
+
+    while array.size(drawnLines) > array.get(renderCursor, 0)
+        line.delete(array.pop(drawnLines))
+    while array.size(drawnLabels) > array.get(renderCursor, 1)
+        label.delete(array.pop(drawnLabels))
+
+// Plot confirmed daily deviation bands.
+// This read-only layer uses the same lagged model values and tick rounding as
+// makeObstacleLevels(). Coincident quantiles may overlap; the obstacle map
+// retains family names and groups coincident prices.
+// No use of the current unfinished Daily candle and no retroactive offsets.
+// Constant line colors consume one plot count per curve. Input-only cloud
+// colors do not consume series-color plot counts. No axis or status-line tags.
+plot(showDeviationEquilibrium ? math.round_to_mintick(visualEq) : na, "Deviation | Equilibrium", color = color.gray, linewidth = 2, style = plot.style_linebr, display = display.pane + display.data_window)
+pDevU1 = plot(showDeviationBands ? math.round_to_mintick(visualU1) : na, "Deviation | DU1", color = UPPER46, linewidth = 1, style = plot.style_linebr, display = display.pane + display.data_window)
+pDevU2 = plot(showDeviationBands ? math.round_to_mintick(visualU2) : na, "Deviation | DU2", color = UPPER46, linewidth = 1, style = plot.style_linebr, display = display.pane + display.data_window)
+pDevU3 = plot(showDeviationBands ? math.round_to_mintick(visualU3) : na, "Deviation | DU3", color = UPPER46, linewidth = 1, style = plot.style_linebr, display = display.pane + display.data_window)
+pDevL1 = plot(showDeviationBands ? math.round_to_mintick(visualL1) : na, "Deviation | DL1", color = LOWER46, linewidth = 1, style = plot.style_linebr, display = display.pane + display.data_window)
+pDevL2 = plot(showDeviationBands ? math.round_to_mintick(visualL2) : na, "Deviation | DL2", color = LOWER46, linewidth = 1, style = plot.style_linebr, display = display.pane + display.data_window)
+pDevL3 = plot(showDeviationBands ? math.round_to_mintick(visualL3) : na, "Deviation | DL3", color = LOWER46, linewidth = 1, style = plot.style_linebr, display = display.pane + display.data_window)
+color upperDevCloud = showDeviationBands and showDeviationClouds ? color.new(UPPER46, deviationCloudTransparency) : na
+color lowerDevCloud = showDeviationBands and showDeviationClouds ? color.new(LOWER46, deviationCloudTransparency) : na
+fill(pDevU1, pDevU3, color = upperDevCloud, title = "Deviation | Upper cloud", fillgaps = false)
+fill(pDevL1, pDevL3, color = lowerDevCloud, title = "Deviation | Lower cloud", fillgaps = false)
+
